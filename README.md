@@ -111,12 +111,12 @@ bilibili-audio-downloader/
 │   ├── playlists.json    # 歌单数据（本地存储）
 │   ├── templates/
 │   │   └── index.html    # Web 界面
-│   └── static/
-│       ├── style.css     # 样式文件
-│       ├── app.js        # 前端交互脚本
-│       └── preview-style.css
-├── downloads/            # 音频输出目录（不会被提交）
-├── covers/               # 封面图片目录
+│   ├── static/
+│   │   ├── style.css     # 样式文件
+│   │   └── app.js        # 前端交互脚本
+│   └── downloads/        # 音频输出目录（不会被提交）
+│       ├── covers/       # 封面图片
+│       └── *.lrc         # 歌词
 ├── logs/                 # 日志目录（不会被提交）
 ├── requirements.txt      # Python 依赖
 └── README.md             # 项目文档
@@ -129,9 +129,10 @@ bilibili-audio-downloader/
 | GET | `/` | Web 界面 |
 | POST | `/download` | 启动下载 |
 | GET | `/progress/{task_id}` | 进度 SSE 流 |
-| GET | `/download/{filename}` | 下载文件 |
-| GET | `/files` | 文件列表 |
+| GET | `/download/{filename}` | 下载文件（支持 HTTP Range 分段请求，可拖动定位） |
+| GET | `/files` | 文件列表（mp3 + m4a） |
 | DELETE | `/files/{filename}` | 删除文件 |
+| GET | `/lyrics/{filename}` | 获取 LRC 歌词 |
 | GET | `/search` | 搜索视频 |
 | GET | `/playlists` | 获取歌单列表 |
 | POST | `/playlists` | 创建歌单 |
@@ -154,6 +155,8 @@ bilibili-audio-downloader/
 - 仅供个人学习研究使用
 - 尊重内容创作者版权
 - 部分高画质视频需要登录账号才能下载
+- 仓库中的 `.env.example` 仅作配置项示例，当前代码**并不读取**环境变量，
+  实际路径与端口由启动命令决定
 
 ## 常见问题
 

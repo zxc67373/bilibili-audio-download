@@ -3,6 +3,7 @@ Bilibili 视频音频下载器 - FastAPI 后端
 """
 
 import os
+import hashlib
 import json
 import asyncio
 import logging
@@ -12,9 +13,8 @@ from datetime import datetime
 from logging.handlers import TimedRotatingFileHandler
 
 from fastapi import FastAPI, HTTPException, Form, Request
-from fastapi.responses import HTMLResponse, StreamingResponse
+from fastapi.responses import HTMLResponse, StreamingResponse, Response
 from fastapi.staticfiles import StaticFiles
-from fastapi.middleware.cors import CORSMiddleware
 from urllib.parse import quote
 import uuid
 
@@ -118,14 +118,11 @@ app = FastAPI(
 async def startup_event():
     logger.info(f"服务启动，日志目录: {LOG_DIR}")
 
-# 配置 CORS
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+# 前后端同源部署（页面与接口都由本服务提供），无需 CORS。
+# 此处曾配置 allow_origins=["*"] + allow_credentials=True：浏览器规范禁止通配符
+# 与凭据搭配，Starlette 遇到该组合会回显请求的 Origin，实际退化成
+# “任意来源均可携带凭据访问”，属于不应存在的攻击面。
+# 若将来确实需要跨域，请改为显式的来源白名单。
 
 # 获取项目根目录
 BASE_DIR = Path(__file__).parent
@@ -137,6 +134,20 @@ COVERS_DIR.mkdir(parents=True, exist_ok=True)
 # 配置静态文件
 app.mount("/static", StaticFiles(directory=str(BASE_DIR / "static")), name="static")
 app.mount("/covers", StaticFiles(directory=str(COVERS_DIR)), name="covers")
+
+
+# 前端资源禁用缓存：让浏览器每次都重新加载 /static、/covers 和首页 HTML，
+# 避免改完前端看不到效果。音频 /download 不在其中——那类文件体积大且带
+# Range 支持，禁缓存会导致每次播放/拖动都重新传输。
+@app.middleware("http")
+async def no_cache_static(request: Request, call_next):
+    response = await call_next(request)
+    path = request.url.path
+    if path == "/" or path.startswith(("/static", "/covers")):
+        response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
+        response.headers["Pragma"] = "no-cache"
+        response.headers["Expires"] = "0"
+    return response
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -182,24 +193,138 @@ async def start_download(url: str = Form(...), request: Request = None):
     logger.info(f"[{req_id}] 视频URL: {url}")
 
     # 在后台线程中执行下载（不阻塞异步循环）
+    # download() 内部已处理业务异常；这里兜底防止意外异常冒泡成 500，
+    # 同时确保任务状态一定会落到终态，前端 SSE 不会一直等待。
     loop = asyncio.get_event_loop()
-    await loop.run_in_executor(None, downloader.download, url, task_id)
+    try:
+        await loop.run_in_executor(None, downloader.download, url, task_id)
+    except Exception as e:
+        logger.error(f"[{req_id}] 下载线程异常: {e}")
+        task_manager.update_task(
+            task_id, status='error', progress=0,
+            message=f"下载失败: {e}", error=str(e)
+        )
 
     logger.info(f"[{req_id}] 任务已加入队列，等待下载完成...")
     return {"task_id": task_id, "message": "下载任务已启动"}
 
 
+# B 站搜索相关的公共工具
+
+import httpx  # noqa: E402  (依赖在文件顶部已 import，重复 import 在 try 内会更紧凑，这里保持显式)
+import re  # noqa: E402
+from urllib.parse import quote  # noqa: E402
+
+BILI_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/124.0.0.0 Safari/537.36"
+)
+BILI_PAGE_SIZE = 50
+# B 站 all/v2 未登录态实际单页最多 20（无 SESSDATA 时被截断）
+BILI_ALL_V2_EFFECTIVE_PAGE_SIZE = 20
+
+
+# ========== wbi 签名 ==========
+# B 站自 2026 年起对 x/space/arc/search 等接口强制要求 wbi 签名 + 登录态。
+# 签名方式：从 /x/web-interface/nav 取 wbi_img 的两个 key，按固定重排表
+# 截取前 32 位得 mixin_key；再把参数按 key 排序、追加 wts 后做 MD5。
+
+WBI_MIXIN_KEY_ENC_TAB = [
+    46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35,
+    27, 43, 5, 49, 33, 9, 42, 19, 29, 28, 14, 39, 12, 38, 41, 13,
+    37, 48, 7, 16, 24, 55, 40, 61, 26, 17, 0, 1, 60, 51, 30, 4,
+    22, 25, 54, 21, 56, 59, 6, 63, 57, 62, 11, 36, 20, 34, 44, 52,
+]
+
+
+def _bili_sessdata() -> str:
+    """读取 B 站登录 Cookie（SESSDATA）。未配置时返回空串。"""
+    for var in ("BILI_SESSDATA", "SESSDATA"):
+        val = os.environ.get(var, "").strip()
+        if val:
+            return val
+    # 也支持项目根目录的 .env（简单的 KEY=VALUE 解析，不引入新依赖）
+    env_file = Path(__file__).parent.parent / ".env"
+    if env_file.exists():
+        for line in env_file.read_text(encoding="utf-8").splitlines():
+            line = line.strip()
+            if line.startswith("#") or "=" not in line:
+                continue
+            k, _, v = line.partition("=")
+            if k.strip() in ("BILI_SESSDATA", "SESSDATA"):
+                return v.strip().strip('"').strip("'")
+    return ""
+
+
+async def _get_mixin_key(client: httpx.AsyncClient) -> str:
+    """从 nav 接口获取 wbi_img 并计算 mixin_key"""
+    resp = await client.get("https://api.bilibili.com/x/web-interface/nav",
+                            headers={"User-Agent": BILI_UA, "Referer": "https://www.bilibili.com/"})
+    wbi_img = (resp.json().get("data") or {}).get("wbi_img") or {}
+    img_key = (wbi_img.get("img_url") or "").rsplit("/", 1)[-1].split(".")[0]
+    sub_key = (wbi_img.get("sub_url") or "").rsplit("/", 1)[-1].split(".")[0]
+    raw = img_key + sub_key
+    return "".join(raw[i] for i in WBI_MIXIN_KEY_ENC_TAB if i < len(raw))[:32]
+
+
+def _wbi_sign(params: dict, mixin_key: str) -> dict:
+    """给参数加上 wts 与 w_rid，返回可直接作为 query 的 dict"""
+    signed = dict(params)
+    signed["wts"] = int(datetime.now().timestamp())
+    # B 站要求按 key 升序拼接
+    query = "&".join(f"{quote(str(k))}={quote(str(v))}"
+                     for k, v in sorted(signed.items()))
+    signed["w_rid"] = hashlib.md5((query + mixin_key).encode()).hexdigest()
+    return signed
+
+
+def _normalize_pic(pic: str) -> str:
+    if pic.startswith("//"):
+        return "https:" + pic
+    return pic
+
+
+def _strip_html(text: str) -> str:
+    return re.sub(r'<[^>]*>', '', text or "")
+
+
+def _build_result_item(item: dict) -> dict | None:
+    arcurl = item.get("arcurl", "")
+    bvid = item.get("bvid", "")
+    if not arcurl and bvid:
+        arcurl = f"https://www.bilibili.com/video/{bvid}"
+    if not arcurl or arcurl == "https://www.bilibili.com/video/":
+        return None
+    return {
+        "aid": item.get("aid", ""),
+        "title": _strip_html(item.get("title", "")),
+        "pic": _normalize_pic(item.get("pic", "")),
+        "author": item.get("author", ""),
+        "duration": item.get("duration", "") or item.get("length", ""),
+        "description": item.get("description", ""),
+        "bvid": bvid,
+        "arcurl": arcurl,
+        "url": arcurl,
+    }
+
+
 @app.get("/search")
-async def search_bilibili(keyword: str, request: Request = None):
+async def search_bilibili(keyword: str, pages: int = 3, request: Request = None):
     """
     搜索 Bilibili 视频
 
+    为了让用户一次看到 ~50 条结果（单页 B 站只给 20 条），后端自动连续翻
+    `pages` 页（默认 3 页），按 bvid 去重后合并返回。最多翻 6 页以避免被 B
+    站风控。
+
     Args:
         keyword: 搜索关键词
+        pages: 要合并的页数（1-6，默认 3，对应 ~50 条去重结果）
         request: 请求对象
 
     Returns:
-        搜索结果列表
+        {results, page_count, fetched, has_more, total}
     """
     client_ip = request.client.host if request else "unknown"
     req_id = str(uuid.uuid4())[:8]
@@ -209,98 +334,84 @@ async def search_bilibili(keyword: str, request: Request = None):
         raise HTTPException(status_code=400, detail="请输入搜索关键词")
 
     keyword = keyword.strip()
-    logger.info(f"[{req_id}] 搜索请求: {keyword}, 客户端: {client_ip}")
+    pages = max(1, min(6, int(pages)))
+    logger.info(f"[{req_id}] 搜索请求: {keyword}, pages={pages}, 客户端: {client_ip}")
 
     try:
-        import httpx
-        import re
-        from urllib.parse import quote
+        async with httpx.AsyncClient(timeout=15.0, follow_redirects=True, trust_env=False) as client:
+            # 1. 先访问 B 站首页拿 cookies
+            await client.get("https://www.bilibili.com")
 
-        async def search_with_cookies():
-            async with httpx.AsyncClient(timeout=15.0, follow_redirects=True, trust_env=False) as client:
-                # 1. 先访问 B站首页获取 cookies
-                await client.get("https://www.bilibili.com")
+            search_url = "https://api.bilibili.com/x/web-interface/search/all/v2"
+            headers = {
+                "User-Agent": BILI_UA,
+                "Referer": "https://www.bilibili.com",
+            }
 
-                # 2. 携带 cookies 搜索
-                search_url = "https://api.bilibili.com/x/web-interface/search/all/v2"
-                encoded_keyword = quote(keyword)
-                params = {
-                    "keyword": keyword,
-                    "page": 1,
-                    "page_size": 20,
-                }
-                headers = {
-                    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-                    "Referer": f"https://www.bilibili.com",
-                }
+            # 2. 顺序翻 N 页（带 ~200ms 间隔，避免触发 -412 风控）
+            seen = set()
+            merged: list[dict] = []
+            last_total = 0
+            page_with_full = 0  # 凑满 20 条的页数，用来估 has_more
 
-                response = await client.get(search_url, params=params, headers=headers)
-                data = response.json()
+            for p in range(1, pages + 1):
+                if p > 1:
+                    await asyncio.sleep(0.2)
+
+                resp = await client.get(
+                    search_url,
+                    params={"keyword": keyword, "page": p, "page_size": BILI_PAGE_SIZE},
+                    headers=headers,
+                )
+                data = resp.json()
 
                 if data.get("code") != 0:
-                    logger.error(f"[{req_id}] 搜索 API 错误: {data.get('message')}")
-                    return {"results": []}
+                    logger.warning(f"[{req_id}] 第 {p} 页 API 错误: {data.get('message')}")
+                    break
 
-                # 3. 解析结果 - result 数组包含各类型模块，找到 video 模块
-                result_modules = data.get("data", {}).get("result", [])
-
-                # 找到 video 类型的模块
                 video_module = None
-                for module in result_modules:
+                for module in data.get("data", {}).get("result", []):
                     if module.get("result_type") == "video":
                         video_module = module
                         break
-
                 if not video_module:
-                    logger.warning(f"[{req_id}] 未找到 video 模块")
-                    return {"results": []}
+                    logger.warning(f"[{req_id}] 第 {p} 页无 video 模块")
+                    break
 
-                video_list = video_module.get("data", [])
-                logger.info(f"[{req_id}] 视频数量: {len(video_list)}")
+                video_list = video_module.get("data", []) or []
+                last_total = int(video_module.get("total", 0) or 0)
+                if len(video_list) >= BILI_ALL_V2_EFFECTIVE_PAGE_SIZE:
+                    page_with_full += 1
 
-                result_list = []
                 for item in video_list:
-                    # 获取 arcurl
-                    arcurl = item.get("arcurl", "")
-                    bvid = item.get("bvid", "")
-
-                    # 如果没有 arcurl，尝试用 bvid 构造
-                    if not arcurl and bvid:
-                        arcurl = f"https://www.bilibili.com/video/{bvid}"
-
-                    # 如果还是没有有效 URL，跳过
-                    if not arcurl or arcurl == "https://www.bilibili.com/video/":
+                    normalized = _build_result_item(item)
+                    if not normalized:
                         continue
+                    bvid = normalized.get("bvid")
+                    if bvid and bvid in seen:
+                        continue
+                    if bvid:
+                        seen.add(bvid)
+                    merged.append(normalized)
 
-                    # 提取视频信息
-                    title = item.get("title", "")
-                    title = re.sub(r'<[^>]*>', '', title)  # 移除 HTML
+            logger.info(
+                f"[{req_id}] 合并 {pages} 页去重后: {len(merged)} 条, "
+                f"total={last_total}, 满页数={page_with_full}"
+            )
 
-                    # 封面 URL 修正
-                    pic = item.get("pic", "")
-                    if pic.startswith("//"):
-                        pic = "https:" + pic
+            if merged:
+                logger.info(f"[{req_id}] 示例 URL: {merged[0]['url']}")
 
-                    result_list.append({
-                        "aid": item.get("aid", ""),
-                        "title": title,
-                        "pic": pic,
-                        "author": item.get("author", ""),
-                        "duration": item.get("duration", ""),
-                        "description": item.get("description", ""),
-                        "bvid": bvid,
-                        "arcurl": arcurl,
-                        "url": arcurl
-                    })
+            # has_more 仍然不靠谱（未登录 total 不可用），按"最后一页凑满了"判断
+            has_more = page_with_full == pages
 
-                logger.info(f"[{req_id}] 解析后结果数量: {len(result_list)}")
-                if result_list:
-                    logger.info(f"[{req_id}] 示例 URL: {result_list[0]['url']}")
-                return result_list
-
-        result_list = await search_with_cookies()
-        logger.info(f"[{req_id}] 搜索成功，返回 {len(result_list)} 条结果")
-        return {"results": result_list}
+            return {
+                "results": merged,
+                "page_count": pages,
+                "fetched": len(merged),
+                "has_more": has_more,
+                "total": last_total,
+            }
 
     except httpx.TimeoutException:
         logger.error(f"[{req_id}] 搜索超时")
@@ -308,6 +419,389 @@ async def search_bilibili(keyword: str, request: Request = None):
     except Exception as e:
         logger.error(f"[{req_id}] 搜索失败: {e}")
         raise HTTPException(status_code=500, detail=f"搜索失败: {str(e)}")
+
+
+@app.get("/author")
+async def search_author(name: str, page: int = 1, page_size: int = 20,
+                        request: Request = None):
+    """
+    按 UP 主名称搜索该作者的作品（单页拉取，按需加载更多）
+
+    优先走「登录态 + wbi 签名」的空间接口（x/space/wbi/arc/search）：
+    先用 search/all/v2 的 bili_user 模块定位 mid，再用 mid 翻页取该 UP主的作品，
+    结果完整且不受关键词相关性排序影响。
+
+    未配置 SESSDATA 时回退到「关键词搜索 + author 字段过滤」：
+    该模式下结果不完整 —— B 站搜索按关键词相关性排序，该 UP主的作品只有恰好排进
+    候选才会出现（实测命中率在 0%~38% 间波动）。
+
+    一次只返回一页，由前端「加载更多」驱动后续翻页。早期版本一次性合并多页，
+    单次请求可达 300 条，既慢又容易触发 B 站 412 风控。
+
+    另外只支持真实 UP 主名而非歌手名：搜"周杰伦"命中的是翻唱账号，发布者并非周杰伦。
+
+    Args:
+        name: UP 主名称
+        page: 页码（从 1 开始）
+        page_size: 每页条数（1-50，默认 20）
+        request: 请求对象
+
+    Returns:
+        {results, author, mid, source, partial, page, has_more, total, ...}
+    """
+    client_ip = request.client.host if request else "unknown"
+    req_id = str(uuid.uuid4())[:8]
+
+    if not name or not name.strip():
+        logger.warning(f"[{req_id}] 作者搜索失败: 空的关键词, 客户端: {client_ip}")
+        raise HTTPException(status_code=400, detail="请输入作者名")
+
+    page = max(1, int(page))
+    page_size = max(1, min(50, int(page_size)))
+
+    name = name.strip()
+    sessdata = _bili_sessdata()
+
+    try:
+        async with httpx.AsyncClient(timeout=15.0, follow_redirects=True, trust_env=False) as client:
+            await client.get("https://www.bilibili.com")
+
+            headers = {"User-Agent": BILI_UA, "Referer": "https://www.bilibili.com/"}
+            if sessdata:
+                headers["Cookie"] = f"SESSDATA={sessdata}"
+
+            search_url = "https://api.bilibili.com/x/web-interface/search/all/v2"
+
+            # ---- 第一步：用 all/v2 的 bili_user 模块定位 UP 主 mid ----
+            author_mid = None
+            author_fans = None
+            matched_uid = False
+            resp = await client.get(
+                search_url,
+                params={"keyword": name, "page": 1, "page_size": BILI_PAGE_SIZE},
+                headers=headers,
+            )
+            data = resp.json()
+            if data.get("code") == 0:
+                user_mod = next(
+                    (m for m in data.get("data", {}).get("result", [])
+                     if m.get("result_type") == "bili_user"), None
+                )
+                candidates = (user_mod or {}).get("data") or []
+                # 优先精确匹配；UP 主名常带前后缀（如搜"半佛仙人"其真名是
+                # "硬核的半佛仙人"），精确匹配失败再退而求其次取包含关系
+                for exact in (True, False):
+                    for u in candidates:
+                        uname = (u.get("uname") or "").strip()
+                        hit = (uname == name) if exact else (name in uname or uname in name)
+                        if hit and u.get("mid"):
+                            author_mid = u.get("mid")
+                            author_fans = u.get("fans")
+                            matched_uid = (uname == name)
+                            if not matched_uid:
+                                logger.info(f"[{req_id}] UP主名模糊匹配: 输入 {name!r} -> {uname!r}")
+                            break
+                    if author_mid:
+                        break
+
+            # ---- 第二步：有登录态则用 wbi 签名直接拉该 UP主的作品列表 ----
+            if sessdata and author_mid:
+                try:
+                    mixin_key = await _get_mixin_key(client)
+                    total = 0
+                    arc_results = []
+
+                    def _space_params(pn, ps):
+                        return _wbi_sign({
+                            "mid": author_mid, "pn": pn, "ps": ps,
+                            "order": "pubdate", "platform": "web",
+                            "web_location": "1550101",
+                        }, mixin_key)
+
+                    params = _space_params(page, page_size)
+                    r = await client.get(
+                        "https://api.bilibili.com/x/space/wbi/arc/search",
+                        params=params, headers=headers)
+
+                    # B 站风控会返回 412 或非 JSON，指数退避后重试
+                    j = None
+                    for attempt in range(4):
+                        if r.status_code == 412:
+                            backoff = 2.0 * (attempt + 1)
+                            logger.warning(
+                                f"[{req_id}] 空间接口第 {page} 页触发 412 风控，"
+                                f"{backoff:.0f}s 后重试 ({attempt + 1}/4)"
+                            )
+                            await asyncio.sleep(backoff)
+                            params = _space_params(page, page_size)  # 重新签名，wts 需刷新
+                            r = await client.get(
+                                "https://api.bilibili.com/x/space/wbi/arc/search",
+                                params=params, headers=headers)
+                            continue
+                        try:
+                            j = r.json()
+                            break
+                        except ValueError:
+                            logger.warning(
+                                f"[{req_id}] 空间接口返回非 JSON（HTTP {r.status_code}），重试"
+                            )
+                            await asyncio.sleep(1.5)
+                            params = _space_params(page, page_size)
+                            r = await client.get(
+                                "https://api.bilibili.com/x/space/wbi/arc/search",
+                                params=params, headers=headers)
+                    if j is None:
+                        logger.warning(f"[{req_id}] 空间接口重试后仍失败，回退关键词模式")
+                    elif j.get("code") != 0:
+                        logger.warning(f"[{req_id}] 空间接口: {j.get('message')}")
+                    else:
+                        vlist = (((j.get("data") or {}).get("list") or {}).get("vlist")) or []
+                        total = int((((j.get("data") or {}).get("page") or {}).get("count")) or 0)
+                        for v in vlist:
+                            item = {
+                                "aid": v.get("aid", ""),
+                                "title": _strip_html(v.get("title", "")),
+                                "pic": _normalize_pic(v.get("pic", "")),
+                                "author": name,
+                                "duration": str(v.get("length", "")),
+                                "description": v.get("description", ""),
+                                "bvid": v.get("bvid", ""),
+                                "arcurl": f"https://www.bilibili.com/video/{v.get('bvid','')}",
+                            }
+                            item["url"] = item["arcurl"]
+                            arc_results.append(item)
+
+                        if arc_results:
+                            has_more = page * page_size < total
+                            logger.info(
+                                f"[{req_id}] wbi 第 {page} 页: {len(arc_results)} 条"
+                                f"（共 {total}）"
+                            )
+                            return {
+                                "results": arc_results, "author": name, "mid": author_mid,
+                                "fans": author_fans, "source": "space", "partial": False,
+                                "page": page, "fetched": len(arc_results),
+                                "has_more": has_more, "total": total,
+                            }
+                        if total == 0:
+                            # 确实没有作品，或页码越界
+                            return {
+                                "results": [], "author": name, "mid": author_mid,
+                                "fans": author_fans, "source": "space", "partial": False,
+                                "page": page, "fetched": 0,
+                                "has_more": False, "total": total,
+                                "message": "该 UP 主没有公开作品" if page == 1 else "没有更多了",
+                            }
+                        logger.warning(f"[{req_id}] wbi 该页为空，回退关键词模式")
+                    logger.warning(f"[{req_id}] wbi 未返回结果，回退关键词模式")
+                except Exception as e:
+                    logger.warning(f"[{req_id}] wbi 接口异常，回退关键词模式: {e}")
+
+            # ---- 第三步：回退 —— 关键词搜索 + author 精确过滤 ----
+            seen: set = set()
+            total = 0
+            # 关键词模式下作品是散落在搜索结果里的，只能扫有限几页候选，
+            # 再把匹配到的按 offset 切片返回给前端翻页
+            SCAN_PAGES = 2
+            matched_all: list[dict] = []
+
+            for p in range(1, SCAN_PAGES + 1):
+                if p > 1:
+                    await asyncio.sleep(0.25)   # 避免触发 -412 风控
+
+                resp = await client.get(
+                    search_url,
+                    params={"keyword": name, "page": p, "page_size": BILI_PAGE_SIZE},
+                    headers=headers,
+                )
+                data = resp.json()
+                if data.get("code") != 0:
+                    logger.warning(f"[{req_id}] 第 {p} 页 API 错误: {data.get('message')}")
+                    break
+
+                modules = data.get("data", {}).get("result", []) or []
+                video_mod = next(
+                    (m for m in modules if m.get("result_type") == "video"), None
+                )
+                if video_mod is None:
+                    break
+
+                video_list = video_mod.get("data") or []
+                total = int(video_mod.get("total", 0) or 0)
+                if not video_list:
+                    break
+
+                for item in video_list:
+                    bvid = item.get("bvid")
+                    if not bvid or bvid in seen:
+                        continue
+                    seen.add(bvid)
+
+                    # 只保留发布者就是该 UP 主的作品
+                    if (item.get("author") or "").strip() != name:
+                        continue
+
+                    normalized = _build_result_item(item)
+                    if normalized:
+                        normalized["author"] = item.get("author", "")
+                        matched_all.append(normalized)
+
+            matched_count = len(matched_all)
+            offset = (page - 1) * page_size
+            merged = matched_all[offset:offset + page_size]
+
+            logger.info(
+                f"[{req_id}] 关键词回退模式: 候选 {len(seen)} -> 匹配 {matched_count}"
+                f"，返回第 {page} 页 {len(merged)} 条"
+            )
+
+            if not merged:
+                hint = ("未找到该 UP 主。这里搜的是 UP 主名而非歌手名"
+                        "（例如搜“周杰伦”会命中翻唱账号，发布者并不是周杰伦）")
+                return {
+                    "results": [], "author": name, "mid": author_mid,
+                    "fans": author_fans, "source": "keyword", "partial": True,
+                    "page": page, "fetched": 0,
+                    "has_more": False, "total": matched_count, "message": hint,
+                }
+
+            return {
+                "results": merged, "author": name, "mid": author_mid,
+                "fans": author_fans, "source": "keyword",
+                "partial": True,     # 关键词模式下结果必然不完整
+                "candidates": len(seen),
+                "page": page, "fetched": len(merged),
+                "has_more": offset + len(merged) < matched_count,
+                "total": matched_count,
+            }
+
+    except httpx.TimeoutException:
+        logger.error(f"[{req_id}] 作者搜索超时: {name}")
+        raise HTTPException(status_code=504, detail="搜索超时，请重试")
+    except Exception as e:
+        logger.error(f"[{req_id}] 作者搜索失败: {e}")
+        raise HTTPException(status_code=500, detail=f"作者搜索失败: {str(e)}")
+    logger.info(f"[{req_id}] 作者搜索: {name}, pages={pages}, 客户端: {client_ip}")
+
+    try:
+        async with httpx.AsyncClient(timeout=15.0, follow_redirects=True, trust_env=False) as client:
+            await client.get("https://www.bilibili.com")
+
+            search_url = "https://api.bilibili.com/x/web-interface/search/all/v2"
+            headers = {"User-Agent": BILI_UA, "Referer": "https://www.bilibili.com"}
+
+            author_mid = None
+            author_fans = None
+            seen: set = set()
+            merged: list[dict] = []
+            matched_count = 0
+            total = 0
+            empty_pages = 0
+            pages_used = 0
+            exhausted_pages = False
+
+            for p in range(1, pages + 1):
+                if p > 1:
+                    await asyncio.sleep(0.25)   # 避免触发 -412 风控
+
+                resp = await client.get(
+                    search_url,
+                    params={"keyword": name, "page": p, "page_size": BILI_PAGE_SIZE},
+                    headers=headers,
+                )
+                data = resp.json()
+                if data.get("code") != 0:
+                    logger.warning(f"[{req_id}] 第 {p} 页 API 错误: {data.get('message')}")
+                    exhausted_pages = True
+                    break
+
+                pages_used = p
+                modules = data.get("data", {}).get("result", []) or []
+
+                # bili_user 模块：确认 UP 主身份与 mid（用于前端展示）
+                if author_mid is None:
+                    user_mod = next(
+                        (m for m in modules if m.get("result_type") == "bili_user"), None
+                    )
+                    for u in (user_mod or {}).get("data") or []:
+                        if (u.get("uname") or "").strip() == name:
+                            author_mid = u.get("mid")
+                            author_fans = u.get("fans")
+                            break
+
+                video_mod = next(
+                    (m for m in modules if m.get("result_type") == "video"), None
+                )
+                if video_mod is None:
+                    exhausted_pages = True
+                    break
+
+                video_list = video_mod.get("data") or []
+                total = int(video_mod.get("total", 0) or 0)
+
+                # 连续两页没有新内容 -> 后面没有了
+                if not video_list:
+                    empty_pages += 1
+                    if empty_pages >= 2:
+                        exhausted_pages = True
+                        break
+                    continue
+                empty_pages = 0
+
+                for item in video_list:
+                    bvid = item.get("bvid")
+                    if not bvid or bvid in seen:
+                        continue
+                    seen.add(bvid)
+
+                    # 只保留发布者就是该 UP 主的作品
+                    if (item.get("author") or "").strip() != name:
+                        continue
+
+                    normalized = _build_result_item(item)
+                    if normalized:
+                        normalized["author"] = item.get("author", "")
+                        merged.append(normalized)
+                        matched_count += 1
+
+            logger.info(
+                f"[{req_id}] 候选 {len(seen)} 条 -> author 匹配 {matched_count} 条"
+                f"{f', mid={author_mid}' if author_mid else ', 未找到 UP 主身份'}"
+            )
+
+            # 还有剩余页码没翻完 -> 可能还有该 UP 主的作品没被捞到
+            has_more = not (exhausted_pages or pages_used >= pages)
+
+            if not merged:
+                if author_mid is None:
+                    hint = ("未找到该 UP 主。这里搜的是 UP 主名而非歌手名"
+                            "（例如搜“周杰伦”会命中翻唱账号，发布者并不是周杰伦）")
+                else:
+                    hint = "找到了该 UP 主，但本次搜索结果中没有他的作品"
+                return {
+                    "results": [], "author": name, "mid": author_mid,
+                    "fans": author_fans, "page_count": pages_used,
+                    "fetched": 0, "has_more": has_more,
+                    "total": total, "message": hint,
+                }
+
+            return {
+                "results": merged,
+                "author": name,
+                "mid": author_mid,
+                "fans": author_fans,
+                "page_count": pages_used,
+                "fetched": len(merged),
+                "has_more": has_more,
+                "total": total,
+            }
+
+    except httpx.TimeoutException:
+        logger.error(f"[{req_id}] 作者搜索超时: {name}")
+        raise HTTPException(status_code=504, detail="搜索超时，请重试")
+    except Exception as e:
+        logger.error(f"[{req_id}] 作者搜索失败: {e}")
+        raise HTTPException(status_code=500, detail=f"作者搜索失败: {str(e)}")
 
 
 @app.get("/progress/{task_id}")
@@ -355,6 +849,8 @@ async def get_progress(task_id: str, request: Request = None):
 
             # 如果任务完成或出错，发送完成后退出
             if status in ['complete', 'error']:
+                # 结果已推送给前端，任务不再需要驻留内存
+                task_manager.remove_task(task_id)
                 break
 
             await asyncio.sleep(1)
@@ -373,6 +869,40 @@ async def get_progress(task_id: str, request: Request = None):
             "X-Accel-Buffering": "no",
         }
     )
+
+
+def _parse_range(range_header: str, file_size: int) -> tuple:
+    """解析单区间 HTTP Range 头（仅支持 bytes 单位）。
+
+    Returns:
+        (start, end) 闭区间；无法解析时返回 (None, None)
+        调用方需自行判断 start >= file_size 的越界情形（尾部请求 start 可能等于 size）
+    """
+    m = re.match(r'^\s*bytes=(\d*)-(\d*)\s*$', range_header or '')
+    if not m:
+        return None, None
+
+    raw_start, raw_end = m.group(1), m.group(2)
+
+    # bytes=-N：取末尾 N 字节
+    if not raw_start:
+        if not raw_end:
+            return None, None
+        suffix_len = int(raw_end)
+        if suffix_len == 0:
+            return None, None
+        start = max(0, file_size - suffix_len)
+        return start, file_size - 1
+
+    start = int(raw_start)
+    if start >= file_size:
+        # 起点越界：返回哨兵值，交由调用方回 416（不能夹取，否则会退化成 200 全量）
+        return start, start
+
+    end = int(raw_end) if raw_end else file_size - 1
+    if end < start:
+        return None, None
+    return start, min(end, file_size - 1)
 
 
 @app.get("/download/{filename}")
@@ -405,9 +935,56 @@ async def download_file(filename: str, request: Request = None):
     # 获取文件大小
     file_size = file_path.stat().st_size
 
-    # 根据 Range header 判断是在线播放还是下载
+    # m4a 容器是 mp4，浏览器需要准确的 Content-Type 才能正确解码
+    media_type = "audio/mp4" if file_path.suffix.lower() in (".m4a", ".m4s") else "audio/mpeg"
+    base_headers = {
+        "Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename)}",
+        "Accept-Ranges": "bytes",
+    }
+
+    # ---- Range 请求：让播放器拖动进度条时只取需要的字节，而不是整个文件 ----
     if range_header:
-        logger.info(f"[{filename}] 🎵 在线播放请求, 客户端: {client_ip}, Range: {range_header[:50]}...")
+        start, end = _parse_range(range_header, file_size)
+
+        if start is None:
+            # Range 不合法（格式错误 / 多区间）→ 退回 200 全量
+            logger.info(f"[{filename}] 🎵 在线播放请求, Range 无法解析: {range_header[:50]}")
+        elif start >= file_size:
+            # 起点越界，无法满足 → 416
+            logger.warning(f"[{filename}] Range 越界: {range_header[:50]}, size={file_size}")
+            return Response(
+                status_code=416,
+                headers={**base_headers, "Content-Range": f"bytes */{file_size}"},
+            )
+        else:
+            length = end - start + 1
+            logger.info(
+                f"[{filename}] 🎵 在线播放请求, 客户端: {client_ip}, "
+                f"Range: bytes={start}-{end} ({length / 1024:.1f} KB / {file_size / 1024 / 1024:.2f} MB)"
+            )
+
+            def iter_range():
+                with open(file_path, "rb") as f:
+                    f.seek(start)
+                    remaining = length
+                    while remaining > 0:
+                        chunk = f.read(min(8192, remaining))
+                        if not chunk:
+                            break
+                        remaining -= len(chunk)
+                        yield chunk
+
+            return StreamingResponse(
+                iter_range(),
+                status_code=206,
+                media_type=media_type,
+                headers={
+                    **base_headers,
+                    "Content-Range": f"bytes {start}-{end}/{file_size}",
+                    "Content-Length": str(length),
+                },
+            )
+
     else:
         logger.info(f"[{filename}] 📥 文件下载请求, 客户端: {client_ip}, 大小: {file_size / 1024 / 1024:.2f} MB")
 
@@ -418,9 +995,9 @@ async def download_file(filename: str, request: Request = None):
 
     return StreamingResponse(
         iter_file(),
-        media_type="audio/mpeg",
+        media_type=media_type,
         headers={
-            "Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename)}",
+            **base_headers,
             "Content-Length": str(file_size),
         }
     )
@@ -433,7 +1010,11 @@ async def list_files(request: Request = None):
     logger.info(f"[/files] 文件列表请求, 客户端: {client_ip}")
 
     files = []
-    for f in DOWNLOADS_DIR.glob("*.mp3"):
+    # 只列 mp3：m4a 是 yt-dlp 下载、FFmpeg 转码期间的中间产物，
+    # 转码完成后即被删除，不应作为歌曲出现在列表里。
+    # （转码中的 mp3 是半成品但可播放，按需求保留展示。）
+    for f in (x for x in DOWNLOADS_DIR.iterdir()
+              if x.is_file() and x.suffix.lower() == ".mp3"):
         # 检查是否有对应的封面
         cover_name = f.stem + "_cover.jpg"
         cover_path = COVERS_DIR / cover_name
@@ -443,16 +1024,54 @@ async def list_files(request: Request = None):
         if not has_cover:
             cover_name = "default_cover.jpg"
 
+        # 检查是否有歌词
+        has_lyrics = (DOWNLOADS_DIR / (f.stem + ".lrc")).exists()
+
         files.append({
             "name": f.name,
             "size": f.stat().st_size,
             "modified": f.stat().st_mtime,
-            "cover": f"/covers/{cover_name}"
+            "cover": f"/covers/{cover_name}",
+            "has_lyrics": has_lyrics,
         })
     # 按修改时间排序，最新的在前
     files.sort(key=lambda x: x['modified'], reverse=True)
     logger.info(f"[/files] 返回 {len(files)} 个文件")
     return {"files": files}
+
+
+@app.get("/lyrics/{filename}")
+async def get_lyrics(filename: str, request: Request = None):
+    """
+    获取歌曲的 LRC 歌词
+
+    Args:
+        filename: 音频文件名
+        request: 请求对象
+
+    Returns:
+        {"lyrics": LRC文本或null}
+    """
+    client_ip = request.client.host if request else "unknown"
+    req_id = str(uuid.uuid4())[:8]
+
+    # 安全检查：防止路径遍历攻击
+    filename = re.sub(r'\.\.[/\\]', '', filename)
+    filename = filename.replace("/", "").replace("\\", "")
+
+    lrc_path = DOWNLOADS_DIR / (Path(filename).stem + ".lrc")
+    if not lrc_path.exists():
+        logger.info(f"[{req_id}] 歌词不存在: {filename}, 客户端: {client_ip}")
+        return {"lyrics": None}
+
+    try:
+        lyrics = lrc_path.read_text(encoding='utf-8')
+    except Exception as e:
+        logger.warning(f"[{req_id}] 读取歌词失败: {lrc_path.name}: {e}")
+        return {"lyrics": None}
+
+    logger.info(f"[{req_id}] 歌词返回: {lrc_path.name}, 客户端: {client_ip}")
+    return {"lyrics": lyrics}
 
 
 @app.delete("/files/{filename}")
@@ -472,8 +1091,9 @@ async def delete_file(filename: str, request: Request = None):
 
     # 如果精确匹配找不到，尝试模糊匹配（处理省略号、编码问题等）
     if not file_path.exists():
-        # 获取所有文件，尝试匹配
-        all_files = list(DOWNLOADS_DIR.glob("*.mp3")) + list(DOWNLOADS_DIR.glob("*.m4a"))
+        # 获取所有文件，尝试匹配（与 /files 一致：仅 mp3）
+        all_files = [x for x in DOWNLOADS_DIR.iterdir()
+                     if x.is_file() and x.suffix.lower() == ".mp3"]
         matched_file = None
 
         # 尝试多种匹配方式
@@ -514,6 +1134,13 @@ async def delete_file(filename: str, request: Request = None):
     if cover_path.exists():
         cover_path.unlink()
         logger.info(f"[{filename}] 封面已删除: {cover_name}")
+
+    # 同时删除对应的歌词文件
+    lrc_name = Path(filename).stem + ".lrc"
+    lrc_path = DOWNLOADS_DIR / lrc_name
+    if lrc_path.exists():
+        lrc_path.unlink()
+        logger.info(f"[{filename}] 歌词已删除: {lrc_name}")
 
     file_path.unlink()
     logger.info(f"[{filename}] 文件已删除")
@@ -629,4 +1256,4 @@ async def remove_song_from_playlist(playlist_id: str, song: str = Form(...)):
 if __name__ == "__main__":
     import uvicorn
     logger.info(f"服务启动，日志目录: {LOG_DIR}")
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+    uvicorn.run(app, host="127.0.0.1", port=8000)

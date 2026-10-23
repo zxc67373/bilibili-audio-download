@@ -49,14 +49,11 @@
                                 id="searchInput"
                                 placeholder="搜索 Bilibili 视频..."
                             >
-                            <button type="button" id="searchBtn">
-                                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" width="16" height="16">
-                                    <circle cx="11" cy="11" r="8"/>
-                                    <line x1="21" y1="21" x2="16.65" y2="16.65"/>
-                                </svg>
-                            </button>
+                            <button type="button" id="searchBtn" class="search-mode-btn active" data-mode="video">搜视频</button>
+                            <button type="button" id="searchAuthorBtn" class="search-mode-btn" data-mode="author">搜作者</button>
                         </div>
                         <div class="search-results" id="searchResults"></div>
+                        <button type="button" class="search-load-more" id="searchLoadMore" style="display:none">加载更多</button>
                     </div>
 
                     <div class="progress-container" id="progressContainer" style="display: none;">
@@ -96,7 +93,6 @@
                                 </svg>
                             </div>
                         </div>
-                        <div class="vinyl-center"></div>
                     </div>
 
                     <div class="player-info">
@@ -135,6 +131,20 @@
                             <input type="range" id="volumeBar" class="volume-slider" value="80" min="0" max="100">
                         </div>
                     </div>
+
+                    <!-- 歌词面板 -->
+                    <div class="lyrics-section" id="lyricsSection" style="display:none;">
+                        <div class="lyrics-header">
+                            <span>歌词</span>
+                            <button type="button" class="lyrics-collapse-btn" id="lyricsCollapseBtn" onclick="toggleLyrics()" title="收起/展开歌词">
+                                <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor">
+                                    <path d="M12 8l6 6H6z"/>
+                                </svg>
+                            </button>
+                        </div>
+                        <div class="lyrics-content" id="lyricsContent"></div>
+                    </div>
+
                     <audio id="audioPlayer"></audio>
                 </div>
             </div>

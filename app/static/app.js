@@ -2,6 +2,22 @@
  * Bilibili 音频下载器 - 前端交互逻辑
  */
 
+// ========== 部署在子路径时的 API 前缀 ==========
+// 线上通过 nginx 以 /music/ 子路径反代，nginx 的 sub_filter 只会改写 HTML 里
+// 的静态资源引用，不会改写 JS 里的 fetch('/xxx')。若直接用根路径请求，
+// 会打到 nginx 的 location / （另一个应用）并拿回 HTML，导致 JSON 解析失败。
+// 这里从当前页面路径推导前缀：/music/ -> "/music"，直连 8000 时 -> ""。
+const BASE_PATH = (() => {
+    // pathname 形如 /music/ 或 /music/index.html；取到应用所在的那一段
+    const m = window.location.pathname.match(/^\/(music)(?:\/|$)/);
+    return m ? '/' + m[1] : '';
+})();
+
+// 拼接 API 路径：api('/files') -> '/music/files'
+function api(path) {
+    return BASE_PATH + path;
+}
+
 // DOM 元素
 const downloadForm = document.getElementById('downloadForm');
 const urlInput = document.getElementById('urlInput');
@@ -32,6 +48,11 @@ const totalTimeEl = document.getElementById('totalTime');
 const audioPlayer = document.getElementById('audioPlayer');
 const vinylRecord = document.getElementById('vinylRecord');
 
+// 歌词相关元素
+const lyricsSection = document.getElementById('lyricsSection');
+const lyricsContent = document.getElementById('lyricsContent');
+const lyricsCollapseBtn = document.getElementById('lyricsCollapseBtn');
+
 // 歌单相关元素
 const playlistSection = document.getElementById('playlistSection');
 const playlistList = document.getElementById('playlistList');
@@ -49,6 +70,21 @@ const closeModalBtn = document.getElementById('closeModalBtn');
 const searchInput = document.getElementById('searchInput');
 const searchBtn = document.getElementById('searchBtn');
 const searchResults = document.getElementById('searchResults');
+const searchModeButtons = document.querySelectorAll('.search-mode-btn');
+const searchLoadMore = document.getElementById('searchLoadMore');
+
+// 搜索状态
+let searchMode = 'video';  // 'video' | 'author'
+let searchPage = 1;
+let searchKeyword = '';
+let searchLoading = false;
+let searchHasMore = false;
+let searchSeenBvids = new Set();
+
+const SEARCH_PLACEHOLDERS = {
+    video: '搜索 Bilibili 视频...',
+    author: '输入 UP 主名，例如：影视飓风',
+};
 
 let eventSource = null;
 
@@ -60,12 +96,16 @@ let isPlaying = false;
 let selectedFiles = new Set();
 let userPlaylists = [];
 
+// 歌词状态
+let currentLyrics = '';       // ASR 转写的纯文本歌词
+let lyricsVisible = true;
+
 // ========== 歌单功能（使用后端 API）==========
 
 // 从服务器加载歌单
 async function loadPlaylists() {
     try {
-        const response = await fetch('/playlists');
+        const response = await fetch(api('/playlists'));
         const data = await response.json();
         userPlaylists = data.playlists || [];
     } catch (e) {
@@ -82,7 +122,7 @@ async function createPlaylist(name) {
         return false;
     }
     try {
-        const response = await fetch('/playlists', {
+        const response = await fetch(api('/playlists'), {
             method: 'POST',
             headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
             body: `name=${encodeURIComponent(name.trim())}`
@@ -102,7 +142,7 @@ async function createPlaylist(name) {
 async function deletePlaylist(playlistId) {
     if (!confirm('确定要删除这个歌单吗？')) return;
     try {
-        await fetch(`/playlists/${playlistId}`, { method: 'DELETE' });
+        await fetch(api(`/playlists/${playlistId}`), { method: 'DELETE' });
         userPlaylists = userPlaylists.filter(p => p.id !== playlistId);
         renderPlaylists();
     } catch (e) {
@@ -118,7 +158,7 @@ async function renamePlaylist(playlistId) {
     const newName = prompt('请输入新名称:', playlist.name);
     if (newName && newName.trim()) {
         try {
-            await fetch(`/playlists/${playlistId}`, {
+            await fetch(api(`/playlists/${playlistId}`), {
                 method: 'PUT',
                 headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
                 body: `name=${encodeURIComponent(newName.trim())}`
@@ -137,7 +177,7 @@ async function addSongsToPlaylist(playlistId, songNames) {
     const playlist = userPlaylists.find(p => p.id === playlistId);
     if (!playlist) return;
     try {
-        await fetch(`/playlists/${playlistId}/songs`, {
+        await fetch(api(`/playlists/${playlistId}/songs`), {
             method: 'POST',
             headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
             body: `songs=${encodeURIComponent(JSON.stringify(songNames))}`
@@ -159,7 +199,7 @@ async function removeSongFromPlaylist(playlistId, songName) {
     const userPlaylist = userPlaylists.find(p => p.id === playlistId);
     if (!userPlaylist) return;
     try {
-        await fetch(`/playlists/${playlistId}/songs`, {
+        await fetch(api(`/playlists/${playlistId}/songs`), {
             method: 'DELETE',
             headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
             body: `song=${encodeURIComponent(songName)}`
@@ -181,7 +221,7 @@ function renderPlaylists() {
             <div class="playlist-item" data-id="${p.id}">
                 <div class="playlist-header-row" onclick="togglePlaylistDetail('${p.id}')">
                     <div class="playlist-info">
-                        <span class="playlist-name">${escapeHtml(p.name)}</span>
+                        <span class="playlist-name" title="${escapeAttr(p.name)}">${escapeHtml(p.name)}</span>
                         <span class="playlist-count">${p.songs.length} 首</span>
                     </div>
                     <div class="playlist-actions">
@@ -225,7 +265,7 @@ function renderPlaylistSongs(userPlaylist) {
             <div class="song-cover">
                 ${file.cover ? `<img src="${file.cover}" alt="封面" onerror="this.style.display='none'">` : '<span class="file-icon">🎵</span>'}
             </div>
-            <span class="song-name">${escapeHtml(file.name.replace('.mp3', ''))}</span>
+            <span class="song-name" title="${escapeAttr(file.name.replace(/\.(mp3|m4a)$/i, ''))}">${escapeHtml(file.name.replace(/\.(mp3|m4a)$/i, ''))}</span>
             <button class="song-remove" data-playlist-id="${userPlaylist.id}" data-song-name="${escapeHtml(file.name)}" title="从歌单移除">✕</button>
         </div>
     `).join('');
@@ -317,12 +357,12 @@ function renderFilesList() {
                 </div>
                 <div class="file-info">
                     <div class="file-details">
-                        <div class="file-name">${escapeHtml(file.name.replace('.mp3', ''))}</div>
+                        <div class="file-name" title="${escapeAttr(file.name.replace(/\.(mp3|m4a)$/i, ''))}">${escapeHtml(file.name.replace(/\.(mp3|m4a)$/i, ''))}</div>
                         <div class="file-size">${formatFileSize(file.size)} · ${formatDate(file.modified)}</div>
                     </div>
                 </div>
                 <div class="file-actions">
-                    <a href="/download/${encodeURIComponent(file.name)}" download>下载</a>
+                    <a href="${api(`/download/${encodeURIComponent(file.name)}`)}" download>下载</a>
                     <button onclick="event.stopPropagation(); deleteFile('${file.name.replace(/'/g, "\\'")}')">删除</button>
                 </div>
             </div>
@@ -386,7 +426,7 @@ function renderPlaylistModal() {
         <div class="modal-playlist-item" onclick="addToSelectedPlaylist('${playlist.id}')">
             <div class="modal-playlist-icon">🎵</div>
             <div class="modal-playlist-info">
-                <div class="modal-playlist-name">${escapeHtml(playlist.name)}</div>
+                <div class="modal-playlist-name" title="${escapeAttr(playlist.name)}">${escapeHtml(playlist.name)}</div>
                 <div class="modal-playlist-count">${playlist.songs.length} 首歌曲</div>
             </div>
         </div>
@@ -458,7 +498,7 @@ function formatTime(seconds) {
 async function loadFiles() {
     try {
         // 添加时间戳防止缓存
-        const response = await fetch(`/files?t=${Date.now()}`);
+        const response = await fetch(api(`/files?t=${Date.now()}`));
         const data = await response.json();
 
         playlist = data.files || [];
@@ -472,11 +512,65 @@ async function loadFiles() {
     }
 }
 
-// HTML 转义
+// HTML 转义（用于文本节点）
 function escapeHtml(text) {
     const div = document.createElement('div');
     div.textContent = text;
     return div.innerHTML;
+}
+
+// 属性值转义：除 & < > 外还必须转义引号，
+// 否则标题里的 "（B站标题很常见）会提前闭合 title="..."，导致提示被截断。
+function escapeAttr(text) {
+    return String(text ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+}
+
+// ========== 歌词功能 ==========
+
+// 加载并展示歌词（纯文本，完整显示，不滚动不高亮）
+async function loadLyrics(filename) {
+    currentLyrics = '';
+    lyricsSection.style.display = 'none';
+    lyricsContent.innerHTML = '';
+
+    try {
+        const resp = await fetch(api(`/lyrics/${encodeURIComponent(filename)}`));
+        const data = await resp.json();
+        if (data.lyrics) {
+            currentLyrics = data.lyrics;
+            renderLyrics();
+            lyricsSection.style.display = 'block';
+            if (!lyricsVisible) {
+                lyricsContent.classList.add('collapsed');
+            }
+        }
+    } catch (e) {
+        console.error('加载歌词失败:', e);
+    }
+}
+
+// 渲染歌词：完整展示 ASR 转写文本，按行显示
+function renderLyrics() {
+    const lines = currentLyrics.split('\n').filter(l => l.trim());
+    lyricsContent.innerHTML = lines.map(l =>
+        `<div class="lyric-line">${escapeHtml(l)}</div>`
+    ).join('');
+}
+
+// 不再按时间高亮/滚动歌词
+function updateLyrics() {}
+
+// 展开/收起歌词
+function toggleLyrics() {
+    lyricsVisible = !lyricsVisible;
+    lyricsContent.classList.toggle('collapsed', !lyricsVisible);
+    lyricsCollapseBtn.classList.toggle('collapsed', !lyricsVisible);
+    // 展开后不自动滚动，仅保留当前行高亮
 }
 
 // 删除文件
@@ -486,7 +580,7 @@ async function deleteFile(filename) {
     }
 
     try {
-        const response = await fetch(`/files/${encodeURIComponent(filename)}`, {
+        const response = await fetch(api(`/files/${encodeURIComponent(filename)}`), {
             method: 'DELETE'
         });
 
@@ -515,7 +609,12 @@ function playTrack(index) {
     const audioSrc = `/download/${encodeURIComponent(file.name)}`;
 
     audioPlayer.src = audioSrc;
-    playerTitle.textContent = file.name.replace('.mp3', '');
+    const displayName = file.name.replace(/\.(mp3|m4a)$/i, '');
+    playerTitle.textContent = displayName;
+    playerTitle.title = displayName;   // 标题过长省略号截断，悬停显示全名
+
+    // 加载歌词
+    loadLyrics(file.name);
 
     // 更新唱片机封面
     if (file.cover) {
@@ -596,6 +695,7 @@ audioPlayer.addEventListener('timeupdate', () => {
         currentTimeEl.textContent = formatTime(current);
         progressBar.value = current;
     }
+    updateLyrics();
 });
 
 // 进度条 - 拖动时不暂停，让播放自然继续
@@ -655,7 +755,7 @@ downloadForm.addEventListener('submit', async (e) => {
 
     try {
         // 启动下载任务
-        const response = await fetch('/download', {
+        const response = await fetch(api('/download'), {
             method: 'POST',
             headers: {
                 'Content-Type': 'application/x-www-form-urlencoded',
@@ -693,7 +793,7 @@ function startProgressListener(taskId) {
     }
 
     // 创建 SSE 连接
-    eventSource = new EventSource(`/progress/${taskId}`);
+    eventSource = new EventSource(api(`/progress/${taskId}`));
 
     eventSource.onmessage = (event) => {
         try {
@@ -785,6 +885,7 @@ window.togglePlaylistDetail = togglePlaylistDetail;
 window.playPlaylistSong = playPlaylistSong;
 window.removeSongFromPlaylist = removeSongFromPlaylist;
 window.toggleFilesSection = toggleFilesSection;
+window.toggleLyrics = toggleLyrics;
 
 // 歌单区域展开/收起
 let playlistExpanded = true;
@@ -844,50 +945,176 @@ document.addEventListener('DOMContentLoaded', () => {
 
 // ========== 搜索功能 ==========
 
-// 搜索按钮点击事件
-searchBtn.addEventListener('click', performSearch);
+// 搜视频 / 搜作者：两个按钮各自直接触发对应模式的搜索，无需先切换
+searchModeButtons.forEach(btn => {
+    btn.addEventListener('click', () => {
+        searchMode = btn.dataset.mode;
+        performSearch();
+    });
+});
 
-// 回车搜索
+// 回车：沿用当前高亮按钮的模式
 searchInput.addEventListener('keypress', (e) => {
     if (e.key === 'Enter') {
         performSearch();
     }
 });
 
+// 翻页状态：
+//   搜视频 -> searchPages 表示"后端一次合并几页"（累加式）
+//   搜作者 -> searchAuthorPage 表示"当前是第几页"（每次只请求一页）
+const SEARCH_PAGE_SIZE = 20;   // 作者搜索每页条数
+const AUTHOR_MAX_PAGE = 30;    // 作者搜索最多翻到第几页
+let searchPages = 3;           // 搜视频：后端每次合并的页数
+let searchAuthorPage = 1;      // 搜作者：当前页码
+
+searchLoadMore.addEventListener('click', () => {
+    if (searchLoading || !searchKeyword) return;
+    if (searchMode === 'author') {
+        if (searchAuthorPage >= AUTHOR_MAX_PAGE) return;
+        searchAuthorPage += 1;
+    } else {
+        if (searchPages >= 6) return;
+        searchPages = Math.min(6, searchPages + 2);  // 每次多翻 2 页（封顶 6 页）
+    }
+    searchLoadMore.textContent = '加载中...';
+    loadMoreResults();
+});
+
+async function loadMoreResults() {
+    searchLoading = true;
+    searchLoadMore.classList.add('loading');
+    searchLoadMore.disabled = true;
+    try {
+        const cursor = (searchMode === 'author') ? searchAuthorPage : searchPages;
+        const data = await fetchSearchPage(searchKeyword, cursor);
+        const results = data.results || [];
+        searchHasMore = !!data.has_more;
+        // 用 bvid 去重后再追加
+        const fresh = results.filter(r => {
+            if (!r.bvid) return true;
+            if (searchSeenBvids.has(r.bvid)) return false;
+            searchSeenBvids.add(r.bvid);
+            return true;
+        });
+        renderSearchResults(fresh, true);
+        updateLoadMore();
+    } catch (error) {
+        console.error('加载更多失败:', error);
+        searchLoadMore.textContent = '加载失败，点击重试';
+    } finally {
+        searchLoading = false;
+        searchLoadMore.classList.remove('loading');
+        searchLoadMore.disabled = false;
+    }
+}
+
+async function fetchSearchPage(keyword, pagesOrPage) {
+    const params = new URLSearchParams();
+    if (searchMode === 'author') {
+        // 作者搜索按页加载：一次只取一页，避免一次翻太多触发 B 站 412 风控
+        params.set('name', keyword);
+        params.set('page', String(pagesOrPage));
+        params.set('page_size', String(SEARCH_PAGE_SIZE));
+    } else {
+        params.set('keyword', keyword);
+        params.set('pages', String(pagesOrPage));
+    }
+    const endpoint = searchMode === 'author' ? '/author' : '/search';
+    const response = await fetch(api(`${endpoint}?${params.toString()}`));
+    return response.json();
+}
+
 // 执行搜索
 async function performSearch() {
     const keyword = searchInput.value.trim();
+
+    // 高亮当前模式按钮 + 同步输入框提示，让"按了哪个按钮"始终可见
+    searchModeButtons.forEach(b => b.classList.toggle('active', b.dataset.mode === searchMode));
+    searchInput.placeholder = SEARCH_PLACEHOLDERS[searchMode] || SEARCH_PLACEHOLDERS.video;
+
     if (!keyword) {
-        alert('请输入搜索关键词');
+        alert(searchMode === 'author' ? '请输入作者名' : '请输入搜索关键词');
         return;
     }
+    if (searchLoading) return;
 
-    // 显示加载状态
-    searchResults.innerHTML = '<div class="search-loading">搜索中...</div>';
+    // 重置状态
+    searchKeyword = keyword;
+    searchPages = 3;
+    searchAuthorPage = 1;
+    searchHasMore = false;
+    searchSeenBvids = new Set();
+    const loadingText = (searchMode === 'author')
+        ? '搜索中...'
+        : '搜索中（合并 3 页约 50 条）...';
+    searchResults.innerHTML = `<div class="search-loading">${loadingText}</div>`;
     searchResults.style.display = 'block';
+    searchResults.classList.add('has-content');
+    searchLoadMore.style.display = 'none';
+    searchLoadMore.textContent = '看更多结果';
 
     try {
-        const response = await fetch(`/search?keyword=${encodeURIComponent(keyword)}`);
-        const data = await response.json();
+        const cursor = (searchMode === 'author') ? searchAuthorPage : searchPages;
+        const data = await fetchSearchPage(keyword, cursor);
+        const results = (data.results || []).filter(r => {
+            if (!r.bvid) return true;
+            if (searchSeenBvids.has(r.bvid)) return false;
+            searchSeenBvids.add(r.bvid);
+            return true;
+        });
+        searchHasMore = !!data.has_more;
 
-        if (data.results && data.results.length > 0) {
-            renderSearchResults(data.results);
-            searchResults.classList.add('has-content');
+        if (results.length > 0) {
+            renderSearchResults(results, false);
+            // 作者搜索在未配置登录态时走关键词回退，结果必然不完整，如实告知用户
+            if (searchMode === 'author' && data.partial) {
+                const tip = document.createElement('div');
+                tip.className = 'search-partial-tip';
+                tip.textContent = `仅显示搜索结果中匹配到的 ${results.length} 条，该 UP 主可能还有更多作品（B 站未开放无登录的作品列表接口）`;
+                searchResults.insertBefore(tip, searchResults.firstChild);
+            }
         } else {
-            searchResults.innerHTML = '<div class="search-empty">未找到相关视频</div>';
-            searchResults.classList.add('has-content');
+            const emptyText = data.message
+                ? escapeHtml(data.message)
+                : (searchMode === 'author' ? '未找到该作者的作品' : '未找到相关视频');
+            searchResults.innerHTML = `<div class="search-empty">${emptyText}</div>`;
         }
+        updateLoadMore();
     } catch (error) {
         console.error('搜索失败:', error);
         searchResults.innerHTML = '<div class="search-empty">搜索失败，请重试</div>';
-        searchResults.classList.add('has-content');
+        searchLoadMore.style.display = 'none';
+    }
+}
+
+function updateLoadMore() {
+    if (searchMode === 'author') {
+        if (searchHasMore && searchAuthorPage < AUTHOR_MAX_PAGE) {
+            searchLoadMore.textContent = `加载更多（已显示 ${searchSeenBvids.size} 条）`;
+            searchLoadMore.style.display = 'block';
+        } else {
+            searchLoadMore.textContent = '已加载全部';
+            searchLoadMore.style.display = 'none';
+        }
+        return;
+    }
+    if (searchHasMore && searchPages < 6) {
+        searchLoadMore.textContent = '看更多结果';
+        searchLoadMore.style.display = 'block';
+    } else {
+        searchLoadMore.textContent = '已是当前能拉到的最多';
+        searchLoadMore.style.display = 'none';
     }
 }
 
 // 渲染搜索结果
-function renderSearchResults(results) {
+function renderSearchResults(results, append = false) {
     console.log('搜索结果:', results);  // 调试
-    searchResults.innerHTML = results.map(item => {
+    if (!append) {
+        searchResults.innerHTML = '';
+    }
+    const html = results.map(item => {
         // 处理标题，移除 HTML 标签
         const cleanTitle = item.title ? item.title.replace(/<[^>]*>/g, '') : '无标题';
         // 处理封面 URL
@@ -895,14 +1122,11 @@ function renderSearchResults(results) {
         // 安全处理 URL
         const safeUrl = encodeURIComponent(item.url);
 
-        // 调试：显示实际 URL
-        console.log('视频 URL:', item.url, 'bvid:', item.bvid);
-
         return `
             <div class="search-item" data-url="${escapeHtml(item.url)}">
                 <img class="search-item-cover" src="${coverUrl}" alt="封面" onerror="this.style.display='none'">
                 <div class="search-item-info">
-                    <div class="search-item-title">${escapeHtml(cleanTitle)}</div>
+                    <div class="search-item-title" title="${escapeAttr(cleanTitle)}">${escapeHtml(cleanTitle)}</div>
                     <div class="search-item-author">${escapeHtml(item.author || '未知作者')}</div>
                 </div>
                 <button class="search-item-download" onclick="event.stopPropagation(); downloadFromSearch('${safeUrl}')">下载音频</button>
@@ -910,11 +1134,14 @@ function renderSearchResults(results) {
         `;
     }).join('');
 
+    searchResults.insertAdjacentHTML('beforeend', html);
+    searchResults.classList.add('has-content');
+
     // 点击整行也可以下载
-    document.querySelectorAll('.search-item').forEach(item => {
+    searchResults.querySelectorAll('.search-item:not([data-bound])').forEach(item => {
+        item.setAttribute('data-bound', '1');
         item.addEventListener('click', () => {
             const url = item.dataset.url;
-            console.log('点击的 URL:', url);  // 调试
             downloadFromSearch(url);
         });
     });

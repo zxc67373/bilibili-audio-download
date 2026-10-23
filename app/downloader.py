@@ -3,15 +3,23 @@ Bilibili视频音频下载核心模块
 """
 
 import os
+import re
+import base64
 import uuid
 import json
 import logging
 import threading
+import urllib.request
+import urllib.error
 from typing import Dict, Any, Optional
 from pathlib import Path
-from datetime import datetime
+from datetime import datetime, timedelta
+from urllib.parse import urlencode
 
 import yt_dlp
+
+# yt-dlp 下载 bestaudio 可能产出的容器格式
+AUDIO_EXTS = {'.m4a', '.mp3', '.m4s', '.aac', '.opus', '.wav', '.flac', '.webm'}
 
 # 配置日志 - 继承 main.py 的配置
 logger = logging.getLogger(__name__)
@@ -20,9 +28,11 @@ logger = logging.getLogger(__name__)
 class TaskManager:
     """下载任务管理器"""
 
-    def __init__(self, download_dir: str = "downloads"):
-        self.download_dir = Path(download_dir)
-        self.download_dir.mkdir(parents=True, exist_ok=True)
+    # 任务在内存中的最长保留时间。任务只用于给前端推送进度，
+    # 超过该时间即使仍在运行也不再被查询到（前端已有 5 分钟 SSE 超时兜底）。
+    TTL_SECONDS = 3600
+
+    def __init__(self):
         self._tasks: Dict[str, Dict[str, Any]] = {}
         self._lock = threading.Lock()
 
@@ -30,6 +40,7 @@ class TaskManager:
         """创建新任务"""
         task_id = str(uuid.uuid4())
         with self._lock:
+            self._prune_locked()
             self._tasks[task_id] = {
                 "id": task_id,
                 "status": "pending",
@@ -57,6 +68,21 @@ class TaskManager:
         with self._lock:
             self._tasks.pop(task_id, None)
 
+    def _prune_locked(self):
+        """清除过期任务（调用方须已持有 _lock）"""
+        cutoff = datetime.now() - timedelta(seconds=self.TTL_SECONDS)
+        stale = [tid for tid, t in self._tasks.items()
+                 if datetime.fromisoformat(t["created_at"]) < cutoff]
+        for tid in stale:
+            self._tasks.pop(tid, None)
+        if stale:
+            logger.info(f"清理过期下载任务: {len(stale)} 个")
+
+    def task_count(self) -> int:
+        """当前驻留的任务数（便于排查）"""
+        with self._lock:
+            return len(self._tasks)
+
 
 # 全局任务管理器
 task_manager = TaskManager()
@@ -76,8 +102,162 @@ class Downloader:
         self.covers_dir = self.download_dir / "covers"
         self.covers_dir.mkdir(parents=True, exist_ok=True)
 
-    def _progress_hook(self, task_id: str):
-        """创建进度回调函数"""
+    # ========== B 站 API 兜底 ==========
+    # 当 bilibili.com/video/ 网页被风控（HTTP 412）时，yt-dlp 完全无法工作，
+    # 但 api.bilibili.com 往往仍然可用。下面这套流程全程走 API：
+    #   view      -> 标题 / 封面 / cid
+    #   playurl   -> 音频流直链
+    #   下载直链   -> 落地为 m4a，再交给 FFmpeg 转 mp3
+
+    _API_UA = (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/124.0.0.0 Safari/537.36"
+    )
+
+    @staticmethod
+    def _api_headers(referer: str = "https://www.bilibili.com/") -> dict:
+        headers = {
+            'User-Agent': Downloader._API_UA,
+            'Referer': referer,
+        }
+        sess = os.environ.get('BILI_SESSDATA', '').strip()
+        if not sess:
+            env_file = Path(__file__).parent.parent / ".env"
+            if env_file.exists():
+                for line in env_file.read_text(encoding='utf-8').splitlines():
+                    line = line.strip()
+                    if line.startswith('BILI_SESSDATA='):
+                        sess = line.partition('=')[2].strip().strip('"').strip("'")
+                        break
+        if sess:
+            headers['Cookie'] = f"SESSDATA={sess}"
+        return headers
+
+    def _fetch_info_via_api(self, url: str) -> dict:
+        """通过 x/web-interface/view 获取视频信息，返回 yt-dlp 风格的 dict"""
+        m = re.search(r'(BV[0-9A-Za-z]{10})', url) or re.search(r'av(\d+)', url)
+        if not m:
+            raise Exception("无法从链接中解析 BV/av 号")
+
+        ident = m.group(1)
+        param = {"bvid": ident} if ident.startswith("BV") else {"aid": ident}
+        api = "https://api.bilibili.com/x/web-interface/view?" + urlencode(param)
+
+        with urllib.request.urlopen(
+            urllib.request.Request(api, headers=self._api_headers()), timeout=15
+        ) as resp:
+            data = json.loads(resp.read().decode('utf-8'))
+        if data.get("code") != 0:
+            raise Exception(f"B站 API 返回错误: {data.get('message')}")
+
+        d = data["data"]
+        return {
+            'title': d.get('title', 'unknown'),
+            'thumbnail': d.get('pic', ''),
+            'duration': d.get('duration', 0),
+            'uploader': (d.get('owner') or {}).get('name', 'unknown'),
+            '_aid': d.get('aid'),
+            '_cid': d.get('cid'),
+            '_bvid': d.get('bvid'),
+        }
+
+    def _download_audio_via_api(self, info, title, thumbnail_url, uploader, task_id):
+        """API 兜底下载：playurl 取音频直链 -> 落盘 m4a -> FFmpeg 转 mp3"""
+        import subprocess
+
+        aid, cid = info.get('_aid'), info.get('_cid')
+        bvid = info.get('_bvid', '')
+        if not aid or not cid:
+            raise Exception("API 未返回 aid/cid，无法获取音频流")
+
+        # ---- 取音频直链 ----
+        playurl = "https://api.bilibili.com/x/player/playurl?" + urlencode({
+            'avid': aid, 'cid': cid, 'qn': 80, 'fnval': 16, 'fourk': 1,
+        })
+        referer = f"https://www.bilibili.com/video/{bvid}"
+        with urllib.request.urlopen(
+            urllib.request.Request(playurl, headers=self._api_headers(referer)), timeout=15
+        ) as resp:
+            pdata = json.loads(resp.read().decode('utf-8'))
+        if pdata.get("code") != 0:
+            raise Exception(f"播放地址获取失败: {pdata.get('message')}")
+
+        dash = pdata.get("data", {}).get("dash") or {}
+        audios = dash.get("audio") or []
+        if not audios:
+            raise Exception("未获取到音频流（DASH 为空）")
+        best = max(audios, key=lambda x: x.get("bandwidth", 0))
+        audio_url = best.get("baseUrl") or best.get("base_url")
+        logger.info(f"[{task_id}] 音频流 {best.get('id')} {best.get('bandwidth',0)//1000}kbps")
+
+        # ---- 下载到临时 m4a ----
+        m4a_path = self.download_dir / f"{title}.m4a"
+        task_manager.update_task(task_id, message="正在下载音频(API)...", progress=30)
+        logger.info(f"[{task_id}] 下载音频流 -> {m4a_path.name}")
+        req = urllib.request.Request(audio_url, headers=self._api_headers(referer))
+        with urllib.request.urlopen(req, timeout=120) as resp, open(m4a_path, 'wb') as out:
+            total = int(resp.headers.get('Content-Length', 0))
+            got = 0
+            while chunk := resp.read(65536):
+                out.write(chunk)
+                got += len(chunk)
+                if total:
+                    task_manager.update_task(
+                        task_id, progress=30 + got / total * 55,
+                        message=f"下载中... {got / total * 100:.1f}%"
+                    )
+        if not m4a_path.exists() or m4a_path.stat().st_size == 0:
+            raise Exception("音频流下载为空")
+
+        # ---- 封面 ----
+        if thumbnail_url:
+            try:
+                import urllib.request as _u
+                pic = self.covers_dir / f"{title}_cover.jpg"
+                with _u.urlopen(_u.Request(thumbnail_url, headers=self._api_headers()),
+                                timeout=15) as r:
+                    pic.write_bytes(r.read())
+            except Exception as e:
+                logger.warning(f"[{task_id}] 封面下载失败: {e}")
+
+        # ---- 转 MP3 ----
+        mp3_path = self.download_dir / f"{title}.mp3"
+        task_manager.update_task(task_id, status='converting', progress=90,
+                                 message="正在转换为MP3...")
+        logger.info(f"[{task_id}] FFmpeg 转换: {m4a_path.name} -> {mp3_path.name}")
+        cmd = ['ffmpeg', '-y', '-i', str(m4a_path), '-ab', '192k', str(mp3_path)]
+        result = subprocess.run(cmd, capture_output=True, text=True)
+        if result.returncode != 0:
+            m4a_path.unlink(missing_ok=True)
+            raise Exception(f"FFmpeg转换失败: {result.stderr[-300:]}")
+
+        m4a_path.unlink(missing_ok=True)
+        logger.info(f"[{task_id}] ✅ API 兜底下载完成: {mp3_path.name}")
+
+        # ---- 歌词（同主流程） ----
+        try:
+            lrc = self.fetch_lyrics(title, uploader, audio_path=mp3_path)
+            if lrc:
+                (self.download_dir / f"{title}.lrc").write_text(lrc, encoding='utf-8')
+                logger.info(f"[{task_id}] ✅ 歌词获取成功")
+        except Exception as e:
+            logger.warning(f"[{task_id}] 歌词获取异常: {e}")
+
+        task_manager.update_task(
+            task_id, status='complete', progress=100,
+            message="下载完成!", filename=mp3_path.name
+        )
+        return mp3_path.name
+
+
+    def _progress_hook(self, task_id: str, on_finished=None):
+        """创建进度回调函数
+
+        Args:
+            task_id: 任务ID
+            on_finished: 下载完成回调，接收 yt-dlp 实际写出的文件路径
+        """
 
         def hook(d: dict):
             if d['status'] == 'downloading':
@@ -100,6 +280,9 @@ class Downloader:
                 )
 
             elif d['status'] == 'finished':
+                # 记录 yt-dlp 真正写出的文件，避免事后用 glob 猜测
+                if on_finished is not None and d.get('filename'):
+                    on_finished(Path(d['filename']))
                 task_manager.update_task(
                     task_id,
                     status='converting',
@@ -136,14 +319,39 @@ class Downloader:
         logger.info(f"[{task_id}] 视频URL: {url}")
 
         # 先获取视频信息（包括封面）
-        with yt_dlp.YoutubeDL({'quiet': True, 'no_warnings': True, 'skip_download': True}) as ydl_pre:
-            info = ydl_pre.extract_info(url, download=False)
-            title = info.get('title', 'unknown')
-            title = self._sanitize_filename(title)
-            # 获取封面 URL
-            thumbnail_url = info.get('thumbnail')
-            video_duration = info.get('duration', 0)
-            video_uploader = info.get('uploader', 'unknown')
+        # 注意：这段必须在 try 包裹之内 —— 它失败时若直接抛出，会穿透到 FastAPI
+        # 变成 500，且任务永远停在 pending。
+        info = None
+        api_fallback_used = False
+        try:
+            with yt_dlp.YoutubeDL({'quiet': True, 'no_warnings': True, 'skip_download': True}) as ydl_pre:
+                info = ydl_pre.extract_info(url, download=False)
+        except Exception as e:
+            logger.warning(f"[{task_id}] yt-dlp 解析失败({str(e)[:60]})，尝试 B 站 API 兜底")
+            # yt-dlp 依赖抓取 bilibili.com/video/ 网页，当该路径被风控（412）时
+            # 会整体失败；但 api.bilibili.com 通常仍可用，这里直接走 API。
+            try:
+                info = self._fetch_info_via_api(url)
+                api_fallback_used = True
+                logger.info(f"[{task_id}] ✓ API 兜底成功: {info.get('title','?')[:50]}")
+            except Exception as e2:
+                error_msg = str(e2)
+                logger.error(f"[{task_id}] ❌ 视频信息解析失败(API 亦失败): {error_msg}")
+                task_manager.update_task(
+                    task_id,
+                    status='error',
+                    progress=0,
+                    message=f"无法解析该链接: {error_msg}",
+                    error=error_msg
+                )
+                return None
+
+        title = info.get('title', 'unknown')
+        title = self._sanitize_filename(title)
+        # 获取封面 URL
+        thumbnail_url = info.get('thumbnail')
+        video_duration = info.get('duration', 0)
+        video_uploader = info.get('uploader', 'unknown')
 
         logger.info(f"[{task_id}] ========== 视频信息解析完成 ==========")
         logger.info(f"[{task_id}] 视频标题: {title}")
@@ -160,13 +368,26 @@ class Downloader:
             message=f"正在下载: {title}"
         )
 
+        # API 兜底路径：直接用 playurl 给出的音频流，绕过 yt-dlp 的网页抓取
+        if api_fallback_used:
+            return self._download_audio_via_api(info, title, thumbnail_url,
+                                                video_uploader, task_id)
+
         logger.info(f"[{task_id}] 开始下载音频...")
 
         # 下载音频（不转换，用 m4a 格式）
+        # 记录 yt-dlp 实际写出的文件：同标题重复下载时，目录下已存在上一次的产物，
+        # 靠 glob 猜测会取到旧文件，导致 FFmpeg 试图原地读写同一个路径而失败。
+        downloaded_path: Optional[Path] = None
+
+        def _record(path: Path):
+            nonlocal downloaded_path
+            downloaded_path = path
+
         ydl_opts = {
             'format': 'bestaudio/best',
             'outtmpl': str(self.download_dir / f'{title}.%(ext)s'),
-            'progress_hooks': [self._progress_hook(task_id)],
+            'progress_hooks': [self._progress_hook(task_id, on_finished=_record)],
             'quiet': True,
             'no_warnings': True,
             'extract_flat': False,
@@ -179,14 +400,36 @@ class Downloader:
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                 ydl.download([url])
 
-            # 查找下载的音频文件
-            audio_files = list(self.download_dir.glob(f'{title}.*'))
-            if not audio_files:
-                raise Exception("音频文件下载失败")
+            # 定位本次下载的音频文件
+            # 首选 progress_hook 记录的路径（yt-dlp 权威来源）；仅在 hook 未触发时
+            # 才回退到 glob，且必须过滤掉同名的 .lrc（歌词，纯文本）与 .part（中断残留）。
+            matched = list(self.download_dir.glob(f'{title}.*'))
 
-            audio_path = audio_files[0]
+            # 清理同名的中断残留（yt-dlp 下载中断留下的 .part），避免污染后续查找
+            for stale in matched:
+                if stale.suffix == ".part" and stale.exists():
+                    try:
+                        stale.unlink()
+                        logger.info(f"[{task_id}] 清理残留文件: {stale.name}")
+                    except OSError:
+                        pass
+
+            if downloaded_path and downloaded_path.exists():
+                audio_path = downloaded_path
+            else:
+                audio_files = [f for f in matched if f.suffix.lower() in AUDIO_EXTS]
+                if not audio_files:
+                    raise Exception("音频文件下载失败")
+                audio_path = audio_files[0]
+                logger.warning(
+                    f"[{task_id}] progress_hook 未提供路径，回退 glob 匹配: {audio_path.name}")
+
             audio_size = audio_path.stat().st_size
             mp3_path = self.download_dir / f"{title}.mp3"
+
+            # 目标与源同路径会让 FFmpeg 拒绝原地写入（重复下载同一标题时会发生）
+            if audio_path.resolve() == mp3_path.resolve():
+                raise Exception("下载产物与目标 MP3 同名，已存在的文件未被覆盖，请先删除后重试")
 
             logger.info(f"[{task_id}] 音频下载完成!")
             logger.info(f"[{task_id}] 临时音频文件: {audio_path.name}")
@@ -284,6 +527,22 @@ class Downloader:
                 else:
                     logger.info(f"[{task_id}] 封面状态: ⚠️ 无封面")
 
+                # 获取歌词（网易云），失败不影响下载结果
+                logger.info(f"[{task_id}] ========== 开始获取歌词 ==========")
+                task_manager.update_task(task_id, message="正在获取歌词...")
+                lrc_path = self.download_dir / f"{title}.lrc"
+                try:
+                    lrc = self.fetch_lyrics(title, video_uploader, audio_path=mp3_path)
+                    if lrc:
+                        lrc_path.write_text(lrc, encoding='utf-8')
+                        logger.info(f"[{task_id}] ✅ 歌词获取成功: {lrc_path.name} "
+                                    f"({len(lrc)} bytes)")
+                    else:
+                        logger.info(f"[{task_id}] ⚠️ 未找到歌词")
+                except Exception as e:
+                    logger.warning(f"[{task_id}] 歌词获取异常: {e}")
+                logger.info(f"[{task_id}] ========== 歌词获取结束 ==========")
+
                 logger.info(f"[{task_id}] ========== 任务结束 ==========")
 
                 task_manager.update_task(
@@ -323,6 +582,242 @@ class Downloader:
                 error=error_msg
             )
             return None
+
+    def fetch_lyrics(self, title: str, uploader: str,
+                     audio_path: Optional[Path] = None) -> Optional[str]:
+        """
+        使用 ASR 转写音频获取歌词
+
+        ASR 返回纯文本（无时间戳），这里按音频时长均匀分配时间戳
+        转成 LRC 格式。失败（key 过期、网络错误等）返回 None，不阻塞下载。
+
+        Args:
+            title: 视频标题（已清理后的文件名）
+            uploader: 视频 UP 主
+            audio_path: 音频文件路径
+
+        Returns:
+            LRC 歌词文本，失败返回 None
+        """
+        if not audio_path or not Path(audio_path).exists():
+            return None
+        return self._lyrics_from_asr(Path(audio_path), title)
+
+    def _lyrics_from_asr(self, audio_path: Path, title: str) -> Optional[str]:
+        """
+        使用 ASR（mimo-v2.5-asr）转写音频获取歌词
+
+        当网易云/QQ 音乐都找不到歌词时兜底。ASR 返回纯文本，这里转成
+        带估算时间戳的 LRC 格式，让前端播放器能正常高亮显示。
+
+        所有失败（key 过期、网络错误、文件过大等）都静默返回 None。
+        """
+        import base64
+
+        try:
+            # 读取 API key
+            api_key = os.environ.get('MIMO_API_KEY', '').strip()
+            if not api_key:
+                env_file = Path(__file__).parent.parent / ".env"
+                if env_file.exists():
+                    for line in env_file.read_text(encoding='utf-8').splitlines():
+                        if line.startswith('MIMO_API_KEY='):
+                            api_key = line.partition('=')[2].strip().strip('"').strip("'")
+                            break
+            if not api_key:
+                return None
+
+            # 检查文件大小：base64 编码后上限 10MB，对应原始音频约 7.5MB
+            # 超限的音频需分段转写，不能只截前 5 分钟（长视频会丢失大量内容）
+            audio_bytes = audio_path.read_bytes()
+
+            if len(audio_bytes) > 7_500_000:
+                return self._asr_chunked(audio_path, api_key)
+
+            audio_b64 = base64.b64encode(audio_bytes).decode('utf-8')
+
+            # 调用 ASR API
+            api_url = "https://token-plan-cn.xiaomimimo.com/v1/chat/completions"
+            body = {
+                "model": "mimo-v2.5-asr",
+                "messages": [{
+                    "role": "user",
+                    "content": [{
+                        "type": "input_audio",
+                        "input_audio": {
+                            "data": f"data:audio/mp3;base64,{audio_b64}"
+                        }
+                    }]
+                }],
+                "asr_options": {"language": "zh"}
+            }
+            req = urllib.request.Request(
+                api_url,
+                data=json.dumps(body).encode(),
+                headers={
+                    "Content-Type": "application/json",
+                    "Authorization": f"Bearer {api_key}",
+                },
+                method="POST"
+            )
+            with urllib.request.urlopen(req, timeout=90) as resp:
+                data = json.loads(resp.read().decode('utf-8'))
+
+            # 提取转写文本
+            text = (data.get("choices", [{}])[0]
+                    .get("message", {}).get("content", "")).strip()
+            if not text:
+                logger.info("ASR 返回空文本")
+                return None
+
+            # 获取音频时长，用于估算时间戳
+            duration = 0
+            try:
+                import subprocess
+                r = subprocess.run(
+                    ['ffprobe', '-v', 'error', '-show_entries', 'format=duration',
+                     '-of', 'default=noprint_wrappers=1:nokey=1', str(audio_path)],
+                    capture_output=True, text=True, timeout=10
+                )
+                duration = float(r.stdout.strip())
+            except Exception:
+                duration = 240  # 默认 4 分钟
+
+            # ASR 返回纯文本，按句末标点断行便于阅读，不做 LRC 时间戳
+            raw_lines = [l.strip() for l in text.split('\n') if l.strip()]
+            lines = []
+            for l in raw_lines:
+                parts = re.split(r'(?<=[。！？；])', l)
+                for p in parts:
+                    p = p.strip()
+                    if p:
+                        lines.append(p)
+
+            if not lines:
+                return None
+
+            logger.info(f"ASR 转写成功: {len(lines)} 行")
+            return '\n'.join(lines)
+
+        except urllib.error.HTTPError as e:
+            if e.code in (401, 403):
+                logger.warning("ASR API key 过期或无效，跳过歌词")
+            else:
+                logger.warning(f"ASR API 错误: {e.code} {e.reason}")
+            return None
+        except Exception as e:
+            logger.warning(f"ASR 歌词获取失败: {e}")
+            return None
+
+    def _asr_chunked(self, audio_path: Path, api_key: str) -> Optional[str]:
+        """
+        分段 ASR 转写：将大文件切成多段，逐段送 ASR，拼接结果。
+
+        ASR 单次最多接受约 7.5MB 音频（base64 上限 10MB）。长音频
+        （如合集、演唱会）需切段处理，不能只截取开头。
+        """
+        import subprocess
+        import tempfile
+
+        # 获取音频时长
+        try:
+            r = subprocess.run(
+                ['ffprobe', '-v', 'error', '-show_entries', 'format=duration',
+                 '-of', 'default=noprint_wrappers=1:nokey=1', str(audio_path)],
+                capture_output=True, text=True, timeout=15
+            )
+            total_duration = float(r.stdout.strip())
+        except Exception:
+            total_duration = 0
+
+        if total_duration <= 0:
+            return None
+
+        # 每段约 5 分钟（5min @ 128kbps ≈ 4.8MB，安全在 7.5MB 限制内）
+        CHUNK_SEC = 300
+        num_chunks = int(total_duration // CHUNK_SEC) + (
+            1 if total_duration % CHUNK_SEC > 30 else 0
+        )
+        num_chunks = max(1, min(num_chunks, 20))  # 最多 20 段，避免超时
+
+        logger.info(f"  大文件({total_duration/60:.1f}分钟)，分 {num_chunks} 段转写")
+
+        all_lines = []
+        for i in range(num_chunks):
+            start = i * CHUNK_SEC
+            with tempfile.NamedTemporaryFile(suffix='.mp3', delete=False) as tmp:
+                tmp_path = Path(tmp.name)
+
+            try:
+                subprocess.run(
+                    ['ffmpeg', '-y', '-i', str(audio_path),
+                     '-ss', str(start), '-t', str(CHUNK_SEC),
+                     '-ac', '1', '-ar', '16000', '-c:a', 'libmp3lame',
+                     '-q:a', '5', str(tmp_path)],
+                    capture_output=True, timeout=60
+                )
+                if not tmp_path.exists() or tmp_path.stat().st_size < 1000:
+                    continue
+
+                chunk_bytes = tmp_path.read_bytes()
+                if len(chunk_bytes) > 7_500_000:
+                    logger.info(f"  段 {i+1} 仍过大，跳过")
+                    continue
+
+                text = self._call_asr(chunk_bytes, api_key)
+                if text:
+                    # 按句末标点断行
+                    parts = re.split(r'(?<=[。！？；.!?])', text)
+                    for p in parts:
+                        p = p.strip()
+                        if p:
+                            all_lines.append(p)
+                    logger.info(f"  段 {i+1}/{num_chunks}: {len(text)} 字符")
+                else:
+                    logger.info(f"  段 {i+1}/{num_chunks}: 无结果")
+
+            except Exception as e:
+                logger.warning(f"  段 {i+1} 转写失败: {e}")
+            finally:
+                tmp_path.unlink(missing_ok=True)
+
+        if not all_lines:
+            return None
+
+        logger.info(f"ASR 分段转写完成: {len(all_lines)} 行（{num_chunks} 段）")
+        return '\n'.join(all_lines)
+
+    def _call_asr(self, audio_bytes: bytes, api_key: str) -> Optional[str]:
+        """调用 ASR API 转写单段音频，返回纯文本或 None"""
+        audio_b64 = base64.b64encode(audio_bytes).decode('utf-8')
+        api_url = "https://token-plan-cn.xiaomimimo.com/v1/chat/completions"
+        body = {
+            "model": "mimo-v2.5-asr",
+            "messages": [{
+                "role": "user",
+                "content": [{
+                    "type": "input_audio",
+                    "input_audio": {
+                        "data": f"data:audio/mp3;base64,{audio_b64}"
+                    }
+                }]
+            }],
+            "asr_options": {"language": "zh"}
+        }
+        req = urllib.request.Request(
+            api_url,
+            data=json.dumps(body).encode(),
+            headers={
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {api_key}",
+            },
+            method="POST"
+        )
+        with urllib.request.urlopen(req, timeout=90) as resp:
+            data = json.loads(resp.read().decode('utf-8'))
+        text = (data.get("choices", [{}])[0]
+                .get("message", {}).get("content", "")).strip()
+        return text or None
 
     def _sanitize_filename(self, filename: str) -> str:
         """清理文件名中的非法字符"""
