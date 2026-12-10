@@ -3,6 +3,7 @@ Bilibili 视频音频下载器 - FastAPI 后端
 """
 
 import os
+import re
 import hashlib
 import json
 import asyncio
@@ -179,6 +180,24 @@ async def start_download(url: str = Form(...), request: Request = None):
         raise HTTPException(status_code=400, detail="请输入视频链接")
 
     url = url.strip()
+
+    # 从混合文本中提取 URL（用户常把标题和链接一起粘贴）
+    # 匹配 http(s):// 开头的 URL，取第一个
+    url_match = re.search(r'https?://[^\s\]}）)。]+', url)
+    if url_match:
+        url = url_match.group(0).rstrip('，,。.')
+
+    # b23.tv 短链接：API 兜底需要 BV/av 号，先解析重定向获取完整 URL
+    # 用 httpx 跟随重定向（即使目标返回 412 也能拿到最终 URL）
+    if 'b23.tv' in url:
+        try:
+            import httpx as _hx
+            with _hx.Client(timeout=10, follow_redirects=True, trust_env=False) as _c:
+                _r = _c.get(url, headers={'User-Agent': 'Mozilla/5.0'})
+                url = str(_r.url)
+            logger.info(f"[{req_id}] b23.tv 短链解析: {url}")
+        except Exception as e:
+            logger.warning(f"[{req_id}] b23.tv 重定向解析失败: {e}")
 
     # 简单的 URL 验证
     if 'bilibili.com' not in url and 'b23.tv' not in url:
@@ -1040,6 +1059,59 @@ async def list_files(request: Request = None):
     return {"files": files}
 
 
+@app.get("/video/pages/{bvid}")
+async def get_video_pages(bvid: str, request: Request = None):
+    """
+    获取分集视频的分集列表
+
+    Args:
+        bvid: 视频 BV 号
+        request: 请求对象
+
+    Returns:
+        {"pages": [{"page": 1, "part": "分集名", "cid": 123, "duration": 60}, ...]}
+    """
+    import sys
+    sys.path.insert(0, str(Path(__file__).parent))
+    from downloader import downloader
+
+    client_ip = request.client.host if request else "unknown"
+    req_id = str(uuid.uuid4())[:8]
+
+    # 安全检查
+    bvid = re.sub(r'[^0-9A-Za-z]', '', bvid)
+
+    try:
+        loop = asyncio.get_event_loop()
+        info = await loop.run_in_executor(
+            None, downloader._fetch_info_via_api, f"https://www.bilibili.com/video/{bvid}"
+        )
+        # 重新调 view API 拿完整分集列表
+        import urllib.request as _u
+        api = f"https://api.bilibili.com/x/web-interface/view?bvid={bvid}"
+        req = _u.Request(api, headers=downloader._api_headers())
+        with _u.urlopen(req, timeout=15) as r:
+            data = json.loads(r.read().decode())
+
+        if data.get("code") != 0:
+            raise Exception(data.get("message", "API 错误"))
+
+        pages = data["data"].get("pages") or []
+        result = [{
+            "page": p.get("page", i + 1),
+            "part": p.get("part", ""),
+            "cid": p.get("cid", 0),
+            "duration": p.get("duration", 0),
+        } for i, p in enumerate(pages)]
+
+        logger.info(f"[{req_id}] {bvid} 分集列表: {len(result)} 集")
+        return {"pages": result}
+
+    except Exception as e:
+        logger.error(f"[{req_id}] 获取分集失败: {e}")
+        raise HTTPException(status_code=500, detail=f"获取分集失败: {str(e)[:80]}")
+
+
 @app.get("/lyrics/{filename}")
 async def get_lyrics(filename: str, request: Request = None):
     """
@@ -1072,6 +1144,51 @@ async def get_lyrics(filename: str, request: Request = None):
 
     logger.info(f"[{req_id}] 歌词返回: {lrc_path.name}, 客户端: {client_ip}")
     return {"lyrics": lyrics}
+
+
+@app.post("/lyrics/generate/{filename}")
+async def generate_lyrics(filename: str, request: Request = None):
+    """
+    手动触发 ASR 转写歌词（下载时不自动执行，由用户点击按钮触发）
+
+    Args:
+        filename: 音频文件名
+        request: 请求对象
+
+    Returns:
+        {"success": bool, "lyrics": str 或 None, "message": str}
+    """
+    client_ip = request.client.host if request else "unknown"
+    req_id = str(uuid.uuid4())[:8]
+
+    # 安全检查
+    filename = re.sub(r'\.\.[/\\]', '', filename)
+    filename = filename.replace("/", "").replace("\\", "")
+
+    audio_path = DOWNLOADS_DIR / filename
+    if not audio_path.exists():
+        raise HTTPException(status_code=404, detail="音频文件不存在")
+
+    lrc_path = DOWNLOADS_DIR / (audio_path.stem + ".lrc")
+
+    logger.info(f"[{req_id}] 手动 ASR 转写: {filename}, 客户端: {client_ip}")
+
+    try:
+        # 在线程池中执行，避免阻塞事件循环（ASR 可能耗时数秒）
+        loop = asyncio.get_event_loop()
+        lrc = await loop.run_in_executor(
+            None, downloader.fetch_lyrics, audio_path.stem, "", audio_path
+        )
+        if lrc:
+            lrc_path.write_text(lrc, encoding='utf-8')
+            logger.info(f"[{req_id}] ✅ ASR 转写成功: {len(lrc)} 字符")
+            return {"success": True, "lyrics": lrc, "message": "歌词已生成"}
+        else:
+            logger.warning(f"[{req_id}] ASR 未返回结果")
+            return {"success": False, "lyrics": None, "message": "未识别到歌词"}
+    except Exception as e:
+        logger.error(f"[{req_id}] ASR 转写失败: {e}")
+        return {"success": False, "lyrics": None, "message": f"转写失败: {str(e)[:80]}"}
 
 
 @app.delete("/files/{filename}")

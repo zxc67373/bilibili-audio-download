@@ -1256,6 +1256,29 @@ header h1 {
     transition: all 0.25s cubic-bezier(0.4, 0, 0.2, 1);
 }
 
+.file-actions .lyrics-btn {
+    width: auto;
+    padding: 0 8px;
+    font-size: 0.78rem;
+    background: var(--bg-elevated);
+    color: var(--text-secondary);
+    border: 1px solid var(--border);
+    cursor: pointer;
+}
+
+.file-actions .lyrics-btn:hover:not(:disabled) {
+    background: var(--primary);
+    color: #fff;
+    border-color: var(--primary);
+}
+
+.file-actions .lyrics-btn.done {
+    background: transparent;
+    color: #4caf50;
+    border-color: transparent;
+    cursor: default;
+}
+
 .file-actions a {
     background: var(--primary);
     color: white;
@@ -1565,6 +1588,105 @@ footer a:hover {
 .search-item-download:hover {
     transform: scale(1.05);
     box-shadow: 0 4px 15px rgba(0, 161, 214, 0.4);
+}
+
+/* 搜索结果操作区（下载 + 分集展开） */
+.search-item-actions {
+    display: flex;
+    gap: 6px;
+    flex-shrink: 0;
+}
+
+.search-item-expand {
+    width: 28px;
+    height: 28px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: var(--bg-elevated);
+    border: 1px solid var(--border);
+    border-radius: var(--radius-sm);
+    color: var(--text-secondary);
+    font-size: 0.7rem;
+    cursor: pointer;
+    transition: all 0.2s;
+}
+
+.search-item-expand:hover {
+    background: var(--primary);
+    color: #fff;
+    border-color: var(--primary);
+}
+
+/* 分集列表 */
+.search-parts {
+    width: 100%;
+    margin-top: 8px;
+    padding-top: 8px;
+    border-top: 1px solid var(--border);
+    box-sizing: border-box;
+}
+
+.search-parts-loading,
+.search-parts-empty {
+    text-align: center;
+    padding: 10px;
+    font-size: 0.8rem;
+    color: var(--text-muted);
+}
+
+.search-part-item {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 8px;
+    border-radius: var(--radius-sm);
+    transition: background 0.2s;
+    cursor: pointer;
+}
+
+.search-part-item:hover {
+    background: var(--bg-elevated);
+}
+
+.search-part-num {
+    flex-shrink: 0;
+    font-size: 0.75rem;
+    font-weight: 600;
+    color: var(--primary);
+    min-width: 28px;
+}
+
+.search-part-name {
+    flex: 1;
+    min-width: 0;
+    font-size: 0.8rem;
+    color: var(--text-title);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+
+.search-part-dur {
+    flex-shrink: 0;
+    font-size: 0.72rem;
+    color: var(--text-muted);
+}
+
+.search-part-dl {
+    flex-shrink: 0;
+    padding: 4px 10px;
+    background: var(--primary-gradient);
+    border: none;
+    border-radius: var(--radius-sm);
+    color: white;
+    font-size: 0.72rem;
+    cursor: pointer;
+    transition: transform 0.2s;
+}
+
+.search-part-dl:hover {
+    transform: scale(1.05);
 }
 
 /* 模态框样式 */

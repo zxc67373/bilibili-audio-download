@@ -115,6 +115,10 @@ class Downloader:
         "Chrome/124.0.0.0 Safari/537.36"
     )
 
+    # B站要求 buvid3 cookie（设备标识），缺失时返回 412。
+    # yt-dlp 会自动生成，我们的 API 调用也需要带上。
+    _BUVID3 = f"{uuid.uuid4()}infoc"
+
     @staticmethod
     def _api_headers(referer: str = "https://www.bilibili.com/") -> dict:
         headers = {
@@ -130,8 +134,10 @@ class Downloader:
                     if line.startswith('BILI_SESSDATA='):
                         sess = line.partition('=')[2].strip().strip('"').strip("'")
                         break
+        cookies = [f"buvid3={Downloader._BUVID3}"]
         if sess:
-            headers['Cookie'] = f"SESSDATA={sess}"
+            cookies.append(f"SESSDATA={sess}")
+        headers['Cookie'] = '; '.join(cookies)
         return headers
 
     def _fetch_info_via_api(self, url: str) -> dict:
@@ -152,6 +158,30 @@ class Downloader:
             raise Exception(f"B站 API 返回错误: {data.get('message')}")
 
         d = data["data"]
+
+        # 解析分集参数 ?p=N（从 1 开始），分集视频每集有独立的 cid
+        p_match = re.search(r'[?&]p=(\d+)', url)
+        pages = d.get('pages') or []
+        if p_match and pages:
+            p_idx = max(1, int(p_match.group(1))) - 1
+            if p_idx < len(pages):
+                part = pages[p_idx]
+                cid = part.get('cid', d.get('cid'))
+                title = d.get('title', 'unknown')
+                part_name = part.get('part', '')
+                if part_name:
+                    title = f"{title} - P{p_idx + 1} {part_name}"
+                return {
+                    'title': title,
+                    'thumbnail': d.get('pic', ''),
+                    'duration': part.get('duration', d.get('duration', 0)),
+                    'uploader': (d.get('owner') or {}).get('name', 'unknown'),
+                    '_aid': d.get('aid'),
+                    '_cid': cid,
+                    '_bvid': d.get('bvid'),
+                    '_part': p_idx + 1,
+                }
+
         return {
             'title': d.get('title', 'unknown'),
             'thumbnail': d.get('pic', ''),
@@ -234,15 +264,6 @@ class Downloader:
 
         m4a_path.unlink(missing_ok=True)
         logger.info(f"[{task_id}] ✅ API 兜底下载完成: {mp3_path.name}")
-
-        # ---- 歌词（同主流程） ----
-        try:
-            lrc = self.fetch_lyrics(title, uploader, audio_path=mp3_path)
-            if lrc:
-                (self.download_dir / f"{title}.lrc").write_text(lrc, encoding='utf-8')
-                logger.info(f"[{task_id}] ✅ 歌词获取成功")
-        except Exception as e:
-            logger.warning(f"[{task_id}] 歌词获取异常: {e}")
 
         task_manager.update_task(
             task_id, status='complete', progress=100,
@@ -527,20 +548,7 @@ class Downloader:
                 else:
                     logger.info(f"[{task_id}] 封面状态: ⚠️ 无封面")
 
-                # 获取歌词（网易云），失败不影响下载结果
-                logger.info(f"[{task_id}] ========== 开始获取歌词 ==========")
-                task_manager.update_task(task_id, message="正在获取歌词...")
-                lrc_path = self.download_dir / f"{title}.lrc"
-                try:
-                    lrc = self.fetch_lyrics(title, video_uploader, audio_path=mp3_path)
-                    if lrc:
-                        lrc_path.write_text(lrc, encoding='utf-8')
-                        logger.info(f"[{task_id}] ✅ 歌词获取成功: {lrc_path.name} "
-                                    f"({len(lrc)} bytes)")
-                    else:
-                        logger.info(f"[{task_id}] ⚠️ 未找到歌词")
-                except Exception as e:
-                    logger.warning(f"[{task_id}] 歌词获取异常: {e}")
+                # 歌词不再自动获取，由前端按钮触发 ASR 转写
                 logger.info(f"[{task_id}] ========== 歌词获取结束 ==========")
 
                 logger.info(f"[{task_id}] ========== 任务结束 ==========")

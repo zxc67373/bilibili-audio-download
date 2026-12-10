@@ -22,3 +22,12 @@ nohup.out
 # yt-dlp 下载中断残留的临时文件
 *.part
 app/playlists.json
+
+# 视频文件与下载临时文件（避免误提交大文件）
+*.mp4
+*.mkv
+*.avi
+*.mov
+*.webm
+*.aria2
+*.torrent

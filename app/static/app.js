@@ -362,6 +362,7 @@ function renderFilesList() {
                     </div>
                 </div>
                 <div class="file-actions">
+                    <button class="lyrics-btn" onclick="event.stopPropagation(); generateLyrics('${file.name.replace(/'/g, "\\'")}', this)" title="ASR 转写歌词">歌词</button>
                     <a href="${api(`/download/${encodeURIComponent(file.name)}`)}" download>下载</a>
                     <button onclick="event.stopPropagation(); deleteFile('${file.name.replace(/'/g, "\\'")}')">删除</button>
                 </div>
@@ -571,6 +572,36 @@ function toggleLyrics() {
     lyricsContent.classList.toggle('collapsed', !lyricsVisible);
     lyricsCollapseBtn.classList.toggle('collapsed', !lyricsVisible);
     // 展开后不自动滚动，仅保留当前行高亮
+}
+
+// 手动触发 ASR 歌词转写
+async function generateLyrics(filename, btn) {
+    if (btn.disabled) return;
+    btn.disabled = true;
+    const original = btn.textContent;
+    btn.textContent = '转写中...';
+
+    try {
+        const resp = await fetch(api(`/lyrics/generate/${encodeURIComponent(filename)}`), {
+            method: 'POST'
+        });
+        const data = await resp.json();
+        if (data.success) {
+            btn.textContent = '✓';
+            btn.classList.add('done');
+            // 刷新文件列表以更新歌词状态
+            await loadFiles();
+        } else {
+            alert(data.message || '转写失败');
+            btn.textContent = original;
+            btn.disabled = false;
+        }
+    } catch (e) {
+        console.error('歌词转写失败:', e);
+        alert('转写失败，请重试');
+        btn.textContent = original;
+        btn.disabled = false;
+    }
 }
 
 // 删除文件
@@ -1110,26 +1141,25 @@ function updateLoadMore() {
 
 // 渲染搜索结果
 function renderSearchResults(results, append = false) {
-    console.log('搜索结果:', results);  // 调试
     if (!append) {
         searchResults.innerHTML = '';
     }
     const html = results.map(item => {
-        // 处理标题，移除 HTML 标签
         const cleanTitle = item.title ? item.title.replace(/<[^>]*>/g, '') : '无标题';
-        // 处理封面 URL
         const coverUrl = item.pic ? (item.pic.startsWith('http') ? item.pic : `https:${item.pic}`) : '';
-        // 安全处理 URL
-        const safeUrl = encodeURIComponent(item.url);
+        const bvid = item.bvid || '';
 
         return `
-            <div class="search-item" data-url="${escapeHtml(item.url)}">
+            <div class="search-item" data-url="${escapeAttr(item.url)}" data-bvid="${escapeAttr(bvid)}">
                 <img class="search-item-cover" src="${coverUrl}" alt="封面" onerror="this.style.display='none'">
                 <div class="search-item-info">
                     <div class="search-item-title" title="${escapeAttr(cleanTitle)}">${escapeHtml(cleanTitle)}</div>
                     <div class="search-item-author">${escapeHtml(item.author || '未知作者')}</div>
                 </div>
-                <button class="search-item-download" onclick="event.stopPropagation(); downloadFromSearch('${safeUrl}')">下载音频</button>
+                <div class="search-item-actions">
+                    <button class="search-item-expand" title="展开分集">▶</button>
+                </div>
+                <div class="search-parts" style="display:none;"></div>
             </div>
         `;
     }).join('');
@@ -1137,22 +1167,112 @@ function renderSearchResults(results, append = false) {
     searchResults.insertAdjacentHTML('beforeend', html);
     searchResults.classList.add('has-content');
 
-    // 点击整行也可以下载
+    // 事件委托：处理所有搜索结果内的按钮
     searchResults.querySelectorAll('.search-item:not([data-bound])').forEach(item => {
         item.setAttribute('data-bound', '1');
+
+        // 展开分集按钮
+        const expandBtn = item.querySelector('.search-item-expand');
+        if (expandBtn) {
+            expandBtn.addEventListener('click', (e) => {
+                e.stopPropagation();
+                toggleParts(expandBtn);
+            });
+        }
+
+        // 点击整行也可以下载（P1 默认）
         item.addEventListener('click', () => {
-            const url = item.dataset.url;
-            downloadFromSearch(url);
+            downloadFromSearch(item.dataset.url);
         });
     });
 }
 
+// 展开/收起分集列表
+async function toggleParts(btn) {
+    const item = btn.closest('.search-item');
+    const partsDiv = item.querySelector('.search-parts');
+    const bvid = item.dataset.bvid;
+
+    if (!bvid) {
+        alert('无法获取视频信息');
+        return;
+    }
+
+    // 已展开则收起
+    if (partsDiv.style.display !== 'none') {
+        partsDiv.style.display = 'none';
+        btn.textContent = '▶';
+        return;
+    }
+
+    // 加载中
+    btn.textContent = '⏳';
+    partsDiv.style.display = 'block';
+    partsDiv.innerHTML = '<div class="search-parts-loading">加载分集中...</div>';
+
+    try {
+        const resp = await fetch(api(`/video/pages/${bvid}`));
+        const data = await resp.json();
+
+        if (!data.pages || data.pages.length <= 1) {
+            // 非分集视频：显示下载按钮
+            const baseUrl = item.dataset.url.split('?')[0];
+            partsDiv.innerHTML = `
+                <div class="search-part-item">
+                    <button class="search-part-dl" data-url="${escapeAttr(baseUrl)}">下载</button>
+                    <span class="search-part-name">非分集视频</span>
+                </div>
+            `;
+            const dlBtn = partsDiv.querySelector('.search-part-dl');
+            dlBtn.addEventListener('click', (e) => {
+                e.stopPropagation();
+                downloadFromSearch(dlBtn.dataset.url);
+            });
+            btn.textContent = '▼';
+            return;
+        }
+
+        // 渲染分集列表（用 data-url 属性存储，避免 onclick 内联编码问题）
+        partsDiv.innerHTML = data.pages.map(p => {
+            const mins = Math.floor(p.duration / 60);
+            const secs = p.duration % 60;
+            const dur = p.duration > 0 ? `${mins}:${String(secs).padStart(2, '0')}` : '';
+            const baseUrl = item.dataset.url.split('?')[0];
+            const partUrl = `${baseUrl}?p=${p.page}`;
+            return `
+                <div class="search-part-item">
+                    <button class="search-part-dl" data-url="${escapeAttr(partUrl)}">下载</button>
+                    <span class="search-part-num">P${p.page}</span>
+                    <span class="search-part-name" title="${escapeAttr(p.part)}">${escapeHtml(p.part)}</span>
+                    <span class="search-part-dur">${dur}</span>
+                </div>
+            `;
+        }).join('');
+
+        // 绑定分集行：点击整行（按钮、标题、时长）都能下载
+        partsDiv.querySelectorAll('.search-part-item:not([data-bound])').forEach(row => {
+            row.setAttribute('data-bound', '1');
+            const dlBtn = row.querySelector('.search-part-dl');
+            row.addEventListener('click', (e) => {
+                e.stopPropagation();
+                if (dlBtn && dlBtn.dataset.url) {
+                    downloadFromSearch(dlBtn.dataset.url);
+                }
+            });
+        });
+
+        btn.textContent = '▼';
+    } catch (e) {
+        console.error('获取分集失败:', e);
+        partsDiv.innerHTML = '<div class="search-parts-empty">获取分集失败</div>';
+        btn.textContent = '▶';
+    }
+}
+
 // 从搜索结果下载
 async function downloadFromSearch(url) {
-    // URL 解码（因为存储时进行了编码）
-    const decodedUrl = decodeURIComponent(url);
-    // 将 URL 填入下载输入框
-    urlInput.value = decodedUrl;
+    // URL 直接使用（data-url 属性已是原始 URL，无需再解码）
+    urlInput.value = url;
 
     // 触发下载表单提交
     downloadForm.dispatchEvent(new Event('submit'));
