@@ -31,3 +31,5 @@ app/playlists.json
 *.webm
 *.aria2
 *.torrent
+# 误下载的影片种子残留
+The.Shawshank*
