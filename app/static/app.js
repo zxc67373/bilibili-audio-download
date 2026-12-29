@@ -1102,7 +1102,9 @@ async function performSearch() {
             if (searchMode === 'author' && data.partial) {
                 const tip = document.createElement('div');
                 tip.className = 'search-partial-tip';
-                tip.textContent = `仅显示搜索结果中匹配到的 ${results.length} 条，该 UP 主可能还有更多作品（B 站未开放无登录的作品列表接口）`;
+                tip.textContent = data.sessdata_expired
+                    ? `仅显示搜索结果中匹配到的 ${results.length} 条：B 站登录态已过期（SESSDATA 失效），更新 .env 中的 BILI_SESSDATA 并重启服务后可获取完整作品列表`
+                    : `仅显示搜索结果中匹配到的 ${results.length} 条，该 UP 主可能还有更多作品（B 站未开放无登录的作品列表接口）`;
                 searchResults.insertBefore(tip, searchResults.firstChild);
             }
         } else {

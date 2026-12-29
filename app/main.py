@@ -276,15 +276,17 @@ def _bili_sessdata() -> str:
     return ""
 
 
-async def _get_mixin_key(client: httpx.AsyncClient) -> str:
-    """从 nav 接口获取 wbi_img 并计算 mixin_key"""
-    resp = await client.get("https://api.bilibili.com/x/web-interface/nav",
-                            headers={"User-Agent": BILI_UA, "Referer": "https://www.bilibili.com/"})
-    wbi_img = (resp.json().get("data") or {}).get("wbi_img") or {}
+async def _get_mixin_key(client: httpx.AsyncClient, headers: dict | None = None) -> tuple[str, bool, str]:
+    """从 nav 接口获取 wbi_img 计算 mixin_key，同时返回是否已登录（SESSDATA 有效）"""
+    hdrs = headers or {"User-Agent": BILI_UA, "Referer": "https://www.bilibili.com/"}
+    resp = await client.get("https://api.bilibili.com/x/web-interface/nav", headers=hdrs)
+    data = resp.json().get("data") or {}
+    wbi_img = data.get("wbi_img") or {}
     img_key = (wbi_img.get("img_url") or "").rsplit("/", 1)[-1].split(".")[0]
     sub_key = (wbi_img.get("sub_url") or "").rsplit("/", 1)[-1].split(".")[0]
     raw = img_key + sub_key
-    return "".join(raw[i] for i in WBI_MIXIN_KEY_ENC_TAB if i < len(raw))[:32]
+    mixin = "".join(raw[i] for i in WBI_MIXIN_KEY_ENC_TAB if i < len(raw))[:32]
+    return mixin, bool(data.get("isLogin")), str(data.get("uname") or "")
 
 
 def _wbi_sign(params: dict, mixin_key: str) -> dict:
@@ -306,6 +308,11 @@ def _normalize_pic(pic: str) -> str:
 
 def _strip_html(text: str) -> str:
     return re.sub(r'<[^>]*>', '', text or "")
+
+
+def _name_key(text: str) -> str:
+    """UP 主名称比较用：忽略大小写与多余空白（实际昵称可能是 小Lin说，用户会输 小lin说）"""
+    return " ".join((text or "").strip().casefold().split())
 
 
 def _build_result_item(item: dict) -> dict | None:
@@ -487,7 +494,8 @@ async def search_author(name: str, page: int = 1, page_size: int = 20,
 
             headers = {"User-Agent": BILI_UA, "Referer": "https://www.bilibili.com/"}
             if sessdata:
-                headers["Cookie"] = f"SESSDATA={sessdata}"
+                # 放进 cookie jar，保留首页下发的 buvid3 等风控 cookie
+                client.cookies.set("SESSDATA", sessdata, domain=".bilibili.com")
 
             search_url = "https://api.bilibili.com/x/web-interface/search/all/v2"
 
@@ -495,6 +503,8 @@ async def search_author(name: str, page: int = 1, page_size: int = 20,
             author_mid = None
             author_fans = None
             matched_uid = False
+            matched_name = None
+            sessdata_expired = False
             resp = await client.get(
                 search_url,
                 params={"keyword": name, "page": 1, "page_size": BILI_PAGE_SIZE},
@@ -509,24 +519,34 @@ async def search_author(name: str, page: int = 1, page_size: int = 20,
                 candidates = (user_mod or {}).get("data") or []
                 # 优先精确匹配；UP 主名常带前后缀（如搜"半佛仙人"其真名是
                 # "硬核的半佛仙人"），精确匹配失败再退而求其次取包含关系
+                target_key = _name_key(name)
                 for exact in (True, False):
                     for u in candidates:
                         uname = (u.get("uname") or "").strip()
-                        hit = (uname == name) if exact else (name in uname or uname in name)
+                        uname_key = _name_key(uname)
+                        hit = (uname_key == target_key) if exact else (target_key in uname_key or uname_key in target_key)
                         if hit and u.get("mid"):
                             author_mid = u.get("mid")
                             author_fans = u.get("fans")
-                            matched_uid = (uname == name)
+                            matched_name = uname
+                            matched_uid = (uname_key == target_key)
                             if not matched_uid:
                                 logger.info(f"[{req_id}] UP主名模糊匹配: 输入 {name!r} -> {uname!r}")
+                            elif uname != name:
+                                logger.info(f"[{req_id}] UP主名大小写匹配: 输入 {name!r} -> {uname!r}")
                             break
                     if author_mid:
                         break
 
+            canonical_name = matched_name or name
+
             # ---- 第二步：有登录态则用 wbi 签名直接拉该 UP主的作品列表 ----
             if sessdata and author_mid:
                 try:
-                    mixin_key = await _get_mixin_key(client)
+                    mixin_key, is_login, _login_uname = await _get_mixin_key(client, headers=headers)
+                    if not is_login:
+                        sessdata_expired = True
+                        raise RuntimeError("B 站登录态 SESSDATA 已失效（nav.isLogin=false）")
                     total = 0
                     arc_results = []
 
@@ -581,7 +601,7 @@ async def search_author(name: str, page: int = 1, page_size: int = 20,
                                 "aid": v.get("aid", ""),
                                 "title": _strip_html(v.get("title", "")),
                                 "pic": _normalize_pic(v.get("pic", "")),
-                                "author": name,
+                                "author": canonical_name,
                                 "duration": str(v.get("length", "")),
                                 "description": v.get("description", ""),
                                 "bvid": v.get("bvid", ""),
@@ -621,7 +641,7 @@ async def search_author(name: str, page: int = 1, page_size: int = 20,
             total = 0
             # 关键词模式下作品是散落在搜索结果里的，只能扫有限几页候选，
             # 再把匹配到的按 offset 切片返回给前端翻页
-            SCAN_PAGES = 2
+            SCAN_PAGES = 4
             matched_all: list[dict] = []
 
             for p in range(1, SCAN_PAGES + 1):
@@ -656,8 +676,8 @@ async def search_author(name: str, page: int = 1, page_size: int = 20,
                         continue
                     seen.add(bvid)
 
-                    # 只保留发布者就是该 UP 主的作品
-                    if (item.get("author") or "").strip() != name:
+                    # 只保留发布者就是该 UP 主的作品（大小写不敏感）
+                    if _name_key(item.get("author")) != _name_key(canonical_name):
                         continue
 
                     normalized = _build_result_item(item)
@@ -677,142 +697,26 @@ async def search_author(name: str, page: int = 1, page_size: int = 20,
             if not merged:
                 hint = ("未找到该 UP 主。这里搜的是 UP 主名而非歌手名"
                         "（例如搜“周杰伦”会命中翻唱账号，发布者并不是周杰伦）")
+                if sessdata_expired:
+                    hint += "；B 站登录态 SESSDATA 已失效，请更新 .env 中的 BILI_SESSDATA 后重启服务"
                 return {
                     "results": [], "author": name, "mid": author_mid,
                     "fans": author_fans, "source": "keyword", "partial": True,
                     "page": page, "fetched": 0,
                     "has_more": False, "total": matched_count, "message": hint,
+                    "sessdata_expired": sessdata_expired,
                 }
 
             return {
-                "results": merged, "author": name, "mid": author_mid,
+                "results": merged, "author": name, "matched_author": canonical_name,
+                "mid": author_mid,
                 "fans": author_fans, "source": "keyword",
                 "partial": True,     # 关键词模式下结果必然不完整
                 "candidates": len(seen),
                 "page": page, "fetched": len(merged),
                 "has_more": offset + len(merged) < matched_count,
                 "total": matched_count,
-            }
-
-    except httpx.TimeoutException:
-        logger.error(f"[{req_id}] 作者搜索超时: {name}")
-        raise HTTPException(status_code=504, detail="搜索超时，请重试")
-    except Exception as e:
-        logger.error(f"[{req_id}] 作者搜索失败: {e}")
-        raise HTTPException(status_code=500, detail=f"作者搜索失败: {str(e)}")
-    logger.info(f"[{req_id}] 作者搜索: {name}, pages={pages}, 客户端: {client_ip}")
-
-    try:
-        async with httpx.AsyncClient(timeout=15.0, follow_redirects=True, trust_env=False) as client:
-            await client.get("https://www.bilibili.com")
-
-            search_url = "https://api.bilibili.com/x/web-interface/search/all/v2"
-            headers = {"User-Agent": BILI_UA, "Referer": "https://www.bilibili.com"}
-
-            author_mid = None
-            author_fans = None
-            seen: set = set()
-            merged: list[dict] = []
-            matched_count = 0
-            total = 0
-            empty_pages = 0
-            pages_used = 0
-            exhausted_pages = False
-
-            for p in range(1, pages + 1):
-                if p > 1:
-                    await asyncio.sleep(0.25)   # 避免触发 -412 风控
-
-                resp = await client.get(
-                    search_url,
-                    params={"keyword": name, "page": p, "page_size": BILI_PAGE_SIZE},
-                    headers=headers,
-                )
-                data = resp.json()
-                if data.get("code") != 0:
-                    logger.warning(f"[{req_id}] 第 {p} 页 API 错误: {data.get('message')}")
-                    exhausted_pages = True
-                    break
-
-                pages_used = p
-                modules = data.get("data", {}).get("result", []) or []
-
-                # bili_user 模块：确认 UP 主身份与 mid（用于前端展示）
-                if author_mid is None:
-                    user_mod = next(
-                        (m for m in modules if m.get("result_type") == "bili_user"), None
-                    )
-                    for u in (user_mod or {}).get("data") or []:
-                        if (u.get("uname") or "").strip() == name:
-                            author_mid = u.get("mid")
-                            author_fans = u.get("fans")
-                            break
-
-                video_mod = next(
-                    (m for m in modules if m.get("result_type") == "video"), None
-                )
-                if video_mod is None:
-                    exhausted_pages = True
-                    break
-
-                video_list = video_mod.get("data") or []
-                total = int(video_mod.get("total", 0) or 0)
-
-                # 连续两页没有新内容 -> 后面没有了
-                if not video_list:
-                    empty_pages += 1
-                    if empty_pages >= 2:
-                        exhausted_pages = True
-                        break
-                    continue
-                empty_pages = 0
-
-                for item in video_list:
-                    bvid = item.get("bvid")
-                    if not bvid or bvid in seen:
-                        continue
-                    seen.add(bvid)
-
-                    # 只保留发布者就是该 UP 主的作品
-                    if (item.get("author") or "").strip() != name:
-                        continue
-
-                    normalized = _build_result_item(item)
-                    if normalized:
-                        normalized["author"] = item.get("author", "")
-                        merged.append(normalized)
-                        matched_count += 1
-
-            logger.info(
-                f"[{req_id}] 候选 {len(seen)} 条 -> author 匹配 {matched_count} 条"
-                f"{f', mid={author_mid}' if author_mid else ', 未找到 UP 主身份'}"
-            )
-
-            # 还有剩余页码没翻完 -> 可能还有该 UP 主的作品没被捞到
-            has_more = not (exhausted_pages or pages_used >= pages)
-
-            if not merged:
-                if author_mid is None:
-                    hint = ("未找到该 UP 主。这里搜的是 UP 主名而非歌手名"
-                            "（例如搜“周杰伦”会命中翻唱账号，发布者并不是周杰伦）")
-                else:
-                    hint = "找到了该 UP 主，但本次搜索结果中没有他的作品"
-                return {
-                    "results": [], "author": name, "mid": author_mid,
-                    "fans": author_fans, "page_count": pages_used,
-                    "fetched": 0, "has_more": has_more,
-                    "total": total, "message": hint,
-                }
-
-            return {
-                "results": merged,
-                "author": name,
-                "mid": author_mid,
-                "fans": author_fans,
-                "page_count": pages_used,
-                "fetched": len(merged),
-                "has_more": has_more,
-                "total": total,
+                "sessdata_expired": sessdata_expired,
             }
 
     except httpx.TimeoutException:
