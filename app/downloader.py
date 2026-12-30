@@ -625,9 +625,20 @@ class Downloader:
             if not self._asr_openai_config():
                 return None
 
-            # 检查文件大小：base64 编码后过大时分段转写（长视频/演唱会）
+            # 文件过大或音频过长时分段转写，避免单次请求只返回一部分歌词
             audio_bytes = audio_path.read_bytes()
-            if len(audio_bytes) > 7_500_000:
+            duration = 0.0
+            try:
+                import subprocess
+                _p = subprocess.run(
+                    ['ffprobe', '-v', 'error', '-show_entries', 'format=duration',
+                     '-of', 'default=noprint_wrappers=1:nokey=1', str(audio_path)],
+                    capture_output=True, text=True, timeout=10
+                )
+                duration = float(_p.stdout.strip() or 0)
+            except Exception:
+                duration = 0.0
+            if len(audio_bytes) > 7_500_000 or duration > 180:
                 return self._asr_chunked(audio_path)
 
             text = self._call_asr(audio_bytes)
@@ -698,12 +709,12 @@ class Downloader:
         if total_duration <= 0:
             return None
 
-        # 每段约 5 分钟（5min @ 128kbps ≈ 4.8MB，安全在 7.5MB 限制内）
-        CHUNK_SEC = 300
+        # 每段约 2 分钟：模型单次处理越长越容易漏歌词/提前结束
+        CHUNK_SEC = 120
         num_chunks = int(total_duration // CHUNK_SEC) + (
-            1 if total_duration % CHUNK_SEC > 30 else 0
+            1 if total_duration % CHUNK_SEC > 10 else 0
         )
-        num_chunks = max(1, min(num_chunks, 20))  # 最多 20 段，避免超时
+        num_chunks = max(1, min(num_chunks, 60))  # 最多 60 段（约 2 小时）
 
         logger.info(f"  大文件({total_duration/60:.1f}分钟)，分 {num_chunks} 段转写")
 
@@ -781,8 +792,9 @@ class Downloader:
         model = "mimo-v2.6-pro"
         audio_b64 = base64.b64encode(audio_bytes).decode('utf-8')
         prompt = (
-            "这是一段音频/歌曲片段。请把其中能听到的人声内容完整转写成中文文本，"
-            "保持原有顺序；听不清的地方按发音记录。只输出转写结果，不要解释、不要加标题。"
+            "这是一段音频/歌曲片段。请从头到尾完整转写其中的人声歌词为中文文本，"
+            "保持原有顺序；重复出现的副歌、重复歌词也要逐次完整写出，不要省略、合并或跳过重复部分；"
+            "听不清的地方按发音记录。只输出转写结果，不要解释、不要加标题。"
         )
         body = {
             "model": model,
