@@ -201,20 +201,29 @@ async function renamePlaylist(playlistId) {
 
 // 添加歌曲到歌单
 async function addSongsToPlaylist(playlistId, songNames) {
-    const playlist = userPlaylists.find(p => p.id === playlistId);
-    if (!playlist) return;
+    const target = userPlaylists.find(p => p.id === playlistId);
+    if (!target) return;
     try {
-        await fetch(api(`/playlists/${playlistId}/songs`), {
+        const response = await fetch(api(`/playlists/${playlistId}/songs`), {
             method: 'POST',
             headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
             body: `songs=${encodeURIComponent(JSON.stringify(songNames))}`
         });
+        if (!response.ok) throw new Error(`HTTP ${response.status}`);
+        try {
+            const data = await response.json();
+            if (data.playlist && Array.isArray(data.playlist.songs)) {
+                target.songs = data.playlist.songs;
+            }
+        } catch (_) {}
         for (const name of songNames) {
-            if (!playlist.songs.includes(name)) {
-                playlist.songs.push(name);
+            if (!target.songs.includes(name)) {
+                target.songs.push(name);
             }
         }
-        alert(`已添加到歌单: ${playlist.name}`);
+        // 立即重绘歌单，让数量与展开的歌曲列表马上更新，无需手动刷新页面
+        renderPlaylists();
+        alert(`已添加到歌单: ${target.name}`);
     } catch (e) {
         console.error('添加到歌单失败:', e);
         alert('添加到歌单失败');
