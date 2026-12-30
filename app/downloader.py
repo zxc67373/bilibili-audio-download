@@ -8,6 +8,7 @@ import base64
 import uuid
 import json
 import logging
+import time
 import threading
 import urllib.request
 import urllib.error
@@ -593,13 +594,7 @@ class Downloader:
 
     def fetch_lyrics(self, title: str, uploader: str,
                      audio_path: Optional[Path] = None) -> Optional[str]:
-        """获取歌词 / 字幕：网络搜索 + AI 分析 → AI 直接回答 → ASR 兜底
-
-        1. deepseek-v4.1-flash 分析文件名：歌曲 / 电影 / 课程，提取标题、作者、是否非原版；
-        2. 网络搜索（Bing）获取歌词/字幕网页，deepseek-v4.1-flash-fast 从检索结果中提取正文；
-        3. 仍拿不到则直接问 AI（不确定时要求返回 NO_LYRICS，不编造）；
-        4. 最后用 mimo-v2.6-pro 音频模型转写（歌曲=歌词提示词，电影/课程=对白字幕提示词）。
-        """
+        """获取歌词/字幕：歌曲先让模型直接返回歌词，非歌曲或模型不知道歌词时走 ASR。"""
         if not audio_path or not Path(audio_path).exists():
             return None
         path = Path(audio_path)
@@ -611,19 +606,12 @@ class Downloader:
         kind = meta.get("kind") or "song"
         clean_title = meta.get("title") or path.stem
 
-        try:
-            text = self._search_web_for_media(meta, path.stem)
-        except Exception as e:
-            logger.warning(f"网络搜索歌词/字幕失败: {e}")
-            text = None
-        if text:
-            logger.info(f"歌词/字幕来自网络搜索 + AI 整理: {clean_title}")
-            return text
-
-        text = self._ask_llm_lyrics(meta)
-        if text:
-            logger.info(f"歌词/字幕由 AI 直接回答: {clean_title}")
-            return text
+        if kind == "song":
+            text = self._ask_llm_lyrics(meta)
+            if text:
+                logger.info(f"歌词由模型直接返回（{clean_title} - {meta.get('artist') or '未知歌手'}）")
+                return text
+            logger.info(f"模型无法确认《{clean_title}》歌词，转 ASR 转写")
 
         return self._lyrics_from_asr(path, clean_title, kind=kind)
 
@@ -642,209 +630,6 @@ class Downloader:
     @staticmethod
     def _norm_text(s: str) -> str:
         return re.sub(r'[^\w一-鿿]+', '', (s or '').lower())
-
-    def _web_search(self, query: str, count: int = 6) -> list:
-        """用 Bing HTML 搜索结果，返回 [{title,url,snippet}]"""
-        import requests
-        import html as html_mod
-        headers = {
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
-                          '(KHTML, like Gecko) Chrome/120.0 Safari/537.36',
-            'Accept-Language': 'zh-CN,zh;q=0.9',
-        }
-        try:
-            r = requests.get('https://www.bing.com/search',
-                             params={'q': query, 'setlang': 'zh-CN', 'count': count},
-                             headers=headers, timeout=15)
-            if r.status_code != 200:
-                return []
-            items = re.findall(r'<li class="b_algo".*?</li>', r.text, re.S)
-        except Exception as e:
-            logger.info(f"网络搜索失败（{query}）: {e}")
-            return []
-        out = []
-        for it in items:
-            m = re.search(r'<h2[^>]*>\s*<a[^>]+href="([^"]+)"[^>]*>(.*?)</a>', it, re.S)
-            if not m:
-                continue
-            link = html_mod.unescape(m.group(1))
-            title = html_mod.unescape(re.sub(r'<[^>]+>', '', m.group(2))).strip()
-            sn = re.search(r'<p[^>]*>(.*?)</p>', it, re.S)
-            snippet = html_mod.unescape(re.sub(r'<[^>]+>', ' ', sn.group(1))).strip() if sn else ''
-            snippet = re.sub(r'\s+', ' ', snippet)
-            if link.startswith('http'):
-                out.append({'title': title, 'url': link, 'snippet': snippet})
-            if len(out) >= count:
-                break
-        return out
-
-    def _fetch_page_text(self, url: str, max_chars: int = 5000) -> str:
-        import requests
-        import html as html_mod
-        if not url or not url.startswith('http'):
-            return ''
-        headers = {
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
-                          '(KHTML, like Gecko) Chrome/120.0 Safari/537.36',
-            'Accept-Language': 'zh-CN,zh;q=0.9',
-        }
-        try:
-            r = requests.get(url, headers=headers, timeout=8, allow_redirects=True)
-            if r.status_code != 200:
-                return ''
-            ct = (r.headers.get('content-type') or '').lower()
-            if ct and 'html' not in ct and 'text' not in ct:
-                return ''
-            r.encoding = r.apparent_encoding or 'utf-8'
-            s = r.text
-            s = re.sub(r'<script.*?</script>|<style.*?</style>|<noscript.*?</noscript>',
-                       ' ', s, flags=re.S | re.I)
-            text = html_mod.unescape(re.sub(r'<[^>]+>', '\n', s))
-            lines = []
-            for x in text.splitlines():
-                x = re.sub(r'\s+', ' ', x).strip()
-                if x:
-                    lines.append(x)
-            return '\n'.join(lines)[:max_chars]
-        except Exception:
-            return ''
-
-    def _fetch_baidu_search_text(self, query: str, max_chars: int = 12000) -> str:
-        """移动版百度网页搜索，返回去掉标签后的搜索结果文本（Bing 搜不到歌词时兜底）"""
-        import requests
-        import html as html_mod
-        mh = {
-            'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) '
-                          'AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.0 '
-                          'Mobile/15E148 Safari/604.1',
-            'Accept-Language': 'zh-CN,zh;q=0.9',
-        }
-        try:
-            sess = requests.Session()
-            sess.headers.update(mh)
-            try:
-                sess.get('https://m.baidu.com/', timeout=8)
-            except Exception:
-                pass
-            r = sess.get('https://m.baidu.com/s', params={'wd': query},
-                         headers={'Referer': 'https://m.baidu.com/'}, timeout=15)
-            if r.status_code != 200:
-                return ''
-            r.encoding = 'utf-8'
-            raw = re.sub(r'<script.*?</script>|<style.*?</style>', ' ', r.text, flags=re.S | re.I)
-            text = html_mod.unescape(re.sub(r'<[^>]+>', '\n', raw))
-            lines = []
-            for x in text.splitlines():
-                x = re.sub(r'\s+', ' ', x).strip()
-                if x:
-                    lines.append(x)
-            return '\n'.join(lines)[:max_chars]
-        except Exception as e:
-            logger.info(f"百度搜索失败（{query}）: {e}")
-            return ''
-
-    def _validate_ai_media_text(self, reply: Optional[str], kind: str) -> Optional[str]:
-        if not reply:
-            return None
-        text = reply.strip()
-        if not text or 'NO_LYRICS' in text.upper():
-            return None
-        if any(k in text[:80] for k in ('无法提供', '无法确认', '抱歉', '不能提供', '我这里没有', '没有找到')):
-            return None
-        text = re.sub(r'^```[a-zA-Z]*\s*', '', text)
-        text = re.sub(r'\s*```$', '', text).strip()
-        # 过滤网页残留的注音符号/导航/站点名等无关行
-        cleaned = []
-        for line in text.splitlines():
-            l = line.strip()
-            if not l:
-                continue
-            if re.fullmatch(r'[\u3100-\u312f\u31a0-\u31bf\s·…._-]+', l):
-                continue
-            if len(l) <= 20 and any(k in l for k in ('歌词网', '全网歌词大全', '首页', '导航', '-->', '登录', '注册')):
-                continue
-            cleaned.append(l)
-        text = '\n'.join(cleaned).strip()
-        min_len = 12 if kind in ('movie', 'course', 'other') else 20
-        if len(text) < min_len:
-            return None
-        return text
-
-    def _search_web_for_media(self, meta: dict, stem: str) -> Optional[str]:
-        kind = meta.get('kind') or 'song'
-        title = meta.get('title') or stem
-        artist = meta.get('artist') or ''
-        variant = bool(meta.get('variant'))
-
-        if kind == 'song':
-            queries = []
-            if variant:
-                queries.append(f'"{stem}" 歌词')
-                queries.append(f'"{title}" 歌词')
-            else:
-                queries.append(f'"{title}" 歌词')
-                if artist:
-                    queries.append(f'"{title}" {artist} 歌词')
-        else:
-            queries = [f'"{title}" 字幕', f'"{title}" 台词 字幕', f'{title} 字幕']
-
-        seen_urls = set()
-        for query in queries[:2]:
-            results = self._web_search(query, count=5)
-            if not results:
-                continue
-            parts = []
-            for idx, r in enumerate(results[:3]):
-                if r['url'] in seen_urls:
-                    continue
-                seen_urls.add(r['url'])
-                page_text = self._fetch_page_text(r['url'], max_chars=4500)
-                chunk = f"【结果{idx + 1}】{r['title']}\n链接：{r['url']}\n摘要：{r['snippet']}"
-                if page_text:
-                    chunk += f"\n网页正文：\n{page_text}"
-                parts.append(chunk)
-            if not parts:
-                continue
-            context = '\n\n'.join(parts)[:14000]
-            if kind == 'song':
-                target = f"歌曲《{title}》{('（' + artist + '）') if artist else ''}的完整歌词"
-                note = '如果搜索文本中只有零散歌词片段、没有完整或大部分歌词，只输出 NO_LYRICS。'
-            else:
-                target = f"《{title}》的字幕/对白文本"
-                note = '如果搜索文本中没有完整或大部分字幕/对白内容，只输出 NO_LYRICS。'
-            prompt = (
-                f"请根据下面提供的网络搜索结果，整理出{target}。\n"
-                "要求：只输出正文，逐行排列；去掉网站导航、广告、版权声明、标题、歌手/作词等附加信息；"
-                "不要解释，不要编造。" + note + "\n\n" + context
-            )
-            reply = self._opencode_chat('deepseek-v4.1-flash-fast', prompt, timeout=60,
-                                        session='music-lyrics-web')
-            text = self._validate_ai_media_text(reply, kind)
-            if text:
-                return text
-
-        # Bing 某些中文歌名搜索异常时，用移动版百度搜索文本兜底，再交给 AI 提取
-        for query in queries[:2]:
-            baidu_text = self._fetch_baidu_search_text(query, max_chars=10000)
-            if len(baidu_text) < 80:
-                continue
-            if kind == 'song':
-                target = f"歌曲《{title}》{('（' + artist + '）') if artist else ''}的完整歌词"
-                note = '如果搜索文本中只有零散歌词片段、没有完整或大部分歌词，只输出 NO_LYRICS。'
-            else:
-                target = f"《{title}》的字幕/对白文本"
-                note = '如果搜索文本中没有完整或大部分字幕/对白内容，只输出 NO_LYRICS。'
-            prompt = (
-                f"请根据下面提供的搜索结果文本，整理出{target}。\n"
-                "要求：只输出正文，逐行排列；去掉网站导航、广告、版权声明、标题、歌手/作词、注音符号等附加信息；"
-                "不要解释，不要编造。" + note + "\n\n" + baidu_text
-            )
-            reply = self._opencode_chat('deepseek-v4.1-flash-fast', prompt, timeout=60,
-                                        session='music-lyrics-web')
-            text = self._validate_ai_media_text(reply, kind)
-            if text:
-                return text
-        return None
 
     def _opencode_chat(self, model: str, prompt: str, timeout: int = 60,
                        session: str = "music-lyrics") -> Optional[str]:
@@ -905,6 +690,33 @@ class Downloader:
         cache[stem] = meta
         logger.info(f"媒体识别: {stem} -> {meta}")
         return meta
+
+    def _validate_ai_media_text(self, reply: Optional[str], kind: str) -> Optional[str]:
+        if not reply:
+            return None
+        text = reply.strip()
+        if not text or 'NO_LYRICS' in text.upper():
+            return None
+        if any(k in text[:80] for k in ('无法提供', '无法确认', '抱歉', '不能提供', '我这里没有', '没有找到')):
+            return None
+        text = re.sub(r'^```[a-zA-Z]*\s*', '', text)
+        text = re.sub(r'\s*```$', '', text).strip()
+        # 过滤网页残留的注音符号/导航/站点名等无关行
+        cleaned = []
+        for line in text.splitlines():
+            l = line.strip()
+            if not l:
+                continue
+            if re.fullmatch(r'[\u3100-\u312f\u31a0-\u31bf\s·…._-]+', l):
+                continue
+            if len(l) <= 20 and any(k in l for k in ('歌词网', '全网歌词大全', '首页', '导航', '-->', '登录', '注册')):
+                continue
+            cleaned.append(l)
+        text = '\n'.join(cleaned).strip()
+        min_len = 12 if kind in ('movie', 'course', 'other') else 20
+        if len(text) < min_len:
+            return None
+        return text
 
     def _ask_llm_lyrics(self, meta: dict) -> Optional[str]:
         kind = meta.get('kind') or 'song'
@@ -1087,24 +899,30 @@ class Downloader:
             "Content-Type": "application/json",
             "x-opencode-session": "music-asr",
         }
-        try:
-            r = requests.post(api_url + "/chat/completions", headers=headers,
-                              json=body, timeout=300)
-            if r.status_code in (401, 403):
-                logger.warning(f"ASR({model}) 请求被拒绝: HTTP {r.status_code} {r.text[:120]}")
+        last_err = None
+        for attempt in range(2):
+            try:
+                r = requests.post(api_url + "/chat/completions", headers=headers,
+                                  json=body, timeout=300)
+                if r.status_code in (401, 403):
+                    logger.warning(f"ASR({model}) 请求被拒绝: HTTP {r.status_code} {r.text[:120]}")
+                    return None
+                r.raise_for_status()
+                data = r.json()
+                text = (data.get("choices", [{}])[0]
+                        .get("message", {}).get("content", "") or "").strip()
+                if text:
+                    logger.info(f"ASR({model}/{kind}) 转写 {len(text)} 字符")
+                    return text
+                logger.info(f"ASR({model}/{kind}) 返回空文本")
                 return None
-            r.raise_for_status()
-            data = r.json()
-            text = (data.get("choices", [{}])[0]
-                    .get("message", {}).get("content", "") or "").strip()
-            if text:
-                logger.info(f"ASR({model}/{kind}) 转写 {len(text)} 字符")
-                return text
-            logger.info(f"ASR({model}/{kind}) 返回空文本")
-            return None
-        except Exception as e:
-            logger.warning(f"ASR({model}) 调用失败: {e}")
-            return None
+            except Exception as e:
+                last_err = e
+                logger.warning(f"ASR({model}) 调用失败（第 {attempt + 1} 次）: {e}")
+                if attempt == 0:
+                    time.sleep(2)
+        logger.warning(f"ASR({model}) 最终失败: {last_err}")
+        return None
 
     def _sanitize_filename(self, filename: str) -> str:
         """清理文件名中的非法字符"""
