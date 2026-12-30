@@ -93,6 +93,14 @@
 
     <!-- ========== 主内容 ========== -->
     <main class="content">
+        <section class="hero">
+            <img class="hero-art" src="/static/hero.svg" alt="">
+            <div class="hero-copy">
+                <h1>今晚，听点什么</h1>
+                <p id="heroSub">来自 Bilibili 的音频收藏</p>
+            </div>
+        </section>
+
         <section class="search-section">
             <div class="search-bar">
                 <svg class="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
@@ -235,7 +243,12 @@
                 <input type="text" id="shareLinkInput" readonly aria-label="分享链接">
                 <button type="button" id="copyShareLinkBtn">复制</button>
             </div>
-            <div class="share-tip">打开链接即可在页面直接播放这首歌</div>
+            <label class="share-perm">
+                <input type="checkbox" id="sharePermanent">
+                <span>永久有效（默认 7 天）</span>
+            </label>
+            <div class="share-expiry" id="shareExpiry"></div>
+            <div class="share-tip" id="shareTip">打开链接即可在页面直接播放这首歌</div>
             <a id="openShareLink" class="share-open-btn" target="_blank" rel="noopener">打开分享页 ↗</a>
         </div>
     </div>

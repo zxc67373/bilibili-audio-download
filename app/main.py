@@ -9,6 +9,7 @@ import secrets
 import threading
 import hashlib
 import json
+import time
 import asyncio
 import logging
 from pathlib import Path
@@ -1337,44 +1338,110 @@ def _safe_share_filename(filename: str) -> str:
     return name.replace('/', '').replace('\\', '')
 
 
-def _share_entry(token: str):
-    """根据 token 找到分享的音轨，返回 (token, filename, file_path) 或 None"""
-    if not token or not re.fullmatch(r'[A-Za-z0-9_-]{4,64}', token):
+SHARE_TTL_DAYS = 7
+SHARE_TTL_SECONDS = SHARE_TTL_DAYS * 86400
+
+
+def _share_expiry_ts(entry: dict):
+    """返回过期时间戳；None 表示永久有效"""
+    if not isinstance(entry, dict):
+        return 0
+    if entry.get('permanent'):
         return None
+    exp = entry.get('expiresAt')
+    if isinstance(exp, (int, float)):
+        return float(exp)
+    # 兼容旧数据：createdAt/createdTs + 7 天
+    created = entry.get('createdTs')
+    if isinstance(created, (int, float)):
+        return float(created) + SHARE_TTL_SECONDS
+    created_iso = entry.get('createdAt')
+    if created_iso:
+        try:
+            return datetime.fromisoformat(str(created_iso)).timestamp() + SHARE_TTL_SECONDS
+        except Exception:
+            pass
+    return time.time() + SHARE_TTL_SECONDS
+
+
+def _prune_shares(shares: dict) -> dict:
+    now = time.time()
+    out = {}
+    for t, v in (shares or {}).items():
+        if not isinstance(v, dict):
+            continue
+        exp = _share_expiry_ts(v)
+        if exp is None or exp > now:
+            out[t] = v
+    return out
+
+
+def _share_lookup(token: str):
+    """查询分享 token：status = ok / expired / missing，返回 (status, entry, filename, path)"""
+    if not token or not re.fullmatch(r'[A-Za-z0-9_-]{4,64}', token):
+        return 'missing', None, '', None
     with _SHARES_LOCK:
         entry = _load_shares().get(token)
     if not isinstance(entry, dict):
-        return None
+        return 'missing', None, '', None
     filename = _safe_share_filename(str(entry.get('filename') or ''))
     if not filename or not filename.lower().endswith('.mp3'):
-        return None
+        return 'missing', entry, '', None
     path = DOWNLOADS_DIR / filename
     if not path.exists() or not path.is_file():
-        return None
-    return token, filename, path
+        return 'missing', entry, filename, None
+    exp = _share_expiry_ts(entry)
+    if exp is not None and time.time() >= exp:
+        return 'expired', entry, filename, None
+    return 'ok', entry, filename, path
 
 
 @app.post("/api/share")
-async def create_share(filename: str = Form(...), request: Request = None):
-    """为指定歌曲生成（或复用）分享 token"""
+async def create_share(filename: str = Form(...), permanent: bool = Form(False),
+                       request: Request = None):
+    """为指定歌曲生成（或复用）分享 token；默认 7 天有效，permanent=true 永久有效"""
     clean = _safe_share_filename(filename)
     file_path = DOWNLOADS_DIR / clean
     if not clean or file_path.suffix.lower() != ".mp3" or not file_path.exists():
         raise HTTPException(status_code=404, detail="音频文件不存在")
 
+    now = time.time()
+    expires_at = None if permanent else now + SHARE_TTL_SECONDS
     with _SHARES_LOCK:
-        shares = _load_shares()
-        token = next((t for t, v in shares.items()
-                      if isinstance(v, dict) and v.get('filename') == clean), None)
+        shares = _prune_shares(_load_shares())
+        token = None
+        # 同一首歌、同有效期模式复用 token；7 天链接重新计时
+        for t, v in shares.items():
+            if not isinstance(v, dict) or v.get('filename') != clean:
+                continue
+            if bool(v.get('permanent')) == bool(permanent):
+                token = t
+                if not permanent:
+                    v['createdTs'] = now
+                    v['createdAt'] = datetime.now().isoformat()
+                    v['expiresAt'] = expires_at
+                break
         if not token:
             token = secrets.token_urlsafe(9)
             while token in shares:
                 token = secrets.token_urlsafe(9)
-            shares[token] = {"filename": clean, "createdAt": datetime.now().isoformat()}
-            _save_shares(shares)
+            shares[token] = {
+                "filename": clean,
+                "createdAt": datetime.now().isoformat(),
+                "createdTs": now,
+                "permanent": bool(permanent),
+                "expiresAt": expires_at,
+            }
+        _save_shares(shares)
 
-    logger.info(f"[share] 生成分享链接: {clean} -> {token}")
-    return {"token": token, "filename": clean}
+    logger.info(f"[share] 生成分享链接: {clean} -> {token} ({'永久' if permanent else '7天'})")
+    return {
+        "token": token,
+        "filename": clean,
+        "permanent": bool(permanent),
+        "expiresAt": expires_at,
+        "validDays": None if permanent else SHARE_TTL_DAYS,
+    }
 
 
 def _share_invalid_page(message: str = "分享链接已失效") -> str:
@@ -1489,11 +1556,13 @@ audio{display:none}
 
 @app.get("/share/{token}")
 async def share_page(token: str):
-    entry = _share_entry(token)
-    if not entry:
+    status, _entry, filename, _path = _share_lookup(token)
+    if status == 'expired':
+        return HTMLResponse(_share_invalid_page("分享链接已过期"), status_code=410,
+                            headers={"Cache-Control": "no-store"})
+    if status != 'ok':
         return HTMLResponse(_share_invalid_page(), status_code=404,
                             headers={"Cache-Control": "no-store"})
-    _, filename, _path = entry
     return HTMLResponse(_share_page_html(token, filename),
                         headers={"Cache-Control": "no-store",
                                  "X-Robots-Tag": "noindex, nofollow"})
@@ -1501,10 +1570,11 @@ async def share_page(token: str):
 
 @app.get("/share/cover/{token}")
 async def share_cover(token: str):
-    entry = _share_entry(token)
-    if not entry:
+    status, _entry, filename, _path = _share_lookup(token)
+    if status == 'expired':
+        raise HTTPException(status_code=410, detail="分享链接已过期")
+    if status != 'ok':
         raise HTTPException(status_code=404, detail="分享不存在")
-    _, filename, _path = entry
     cover_path = COVERS_DIR / (Path(filename).stem + "_cover.jpg")
     if not cover_path.exists():
         cover_path = COVERS_DIR / "default_cover.jpg"
@@ -1516,10 +1586,11 @@ async def share_cover(token: str):
 
 @app.get("/share/audio/{token}")
 async def share_audio(token: str, request: Request):
-    entry = _share_entry(token)
-    if not entry:
+    status, _entry, filename, file_path = _share_lookup(token)
+    if status == 'expired':
+        raise HTTPException(status_code=410, detail="分享链接已过期")
+    if status != 'ok' or file_path is None:
         raise HTTPException(status_code=404, detail="分享不存在")
-    _, filename, file_path = entry
     file_size = file_path.stat().st_size
     range_header = request.headers.get("Range")
     base_headers = {

@@ -74,6 +74,11 @@ const shareLinkInput = document.getElementById('shareLinkInput');
 const copyShareLinkBtn = document.getElementById('copyShareLinkBtn');
 const openShareLink = document.getElementById('openShareLink');
 const closeShareModalBtn = document.getElementById('closeShareModalBtn');
+const sharePermanent = document.getElementById('sharePermanent');
+const shareExpiry = document.getElementById('shareExpiry');
+const shareTip = document.getElementById('shareTip');
+let shareCurrentFilename = null;
+let shareReqSeq = 0;
 
 // 搜索相关元素
 const searchInput = document.getElementById('searchInput');
@@ -539,6 +544,8 @@ async function loadFiles() {
 
         const sub = document.getElementById('filesSubtitle');
         if (sub) sub.textContent = `已下载 ${playlist.length} 首音频`;
+        const heroSub = document.getElementById('heroSub');
+        if (heroSub) heroSub.textContent = `Bilibili 收藏 · 共 ${playlist.length} 首音频`;
 
         renderFilesList();
         // 文件加载完成后重新渲染歌单（显示歌曲）
@@ -1034,22 +1041,42 @@ function setButtonLoading(loading) {
 }
 
 // 暴露给全局作用域
-// 分享歌曲：生成公开单曲链接并展示复制弹窗
-async function shareFile(filename) {
+// 分享歌曲：生成公开单曲链接并展示复制弹窗（默认 7 天，可勾选永久有效）
+async function generateShareForCurrent() {
+    if (!shareCurrentFilename) return;
+    const filename = shareCurrentFilename;
+    const permanent = sharePermanent.checked;
+    const seq = ++shareReqSeq;
+    copyShareLinkBtn.disabled = true;
+    shareLinkInput.value = '生成中…';
+    shareExpiry.textContent = '';
     try {
         const resp = await fetch(api('/api/share'), {
             method: 'POST',
             headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-            body: `filename=${encodeURIComponent(filename)}`
+            body: `filename=${encodeURIComponent(filename)}&permanent=${permanent ? 'true' : 'false'}`
         });
         const data = await resp.json();
         if (!resp.ok) throw new Error(data.detail || '生成分享链接失败');
+        if (seq !== shareReqSeq || filename !== shareCurrentFilename) return;
         const url = window.location.origin + BASE_PATH + '/share/' + data.token;
-        shareTrackName.textContent = filename.replace(/\.(mp3|m4a)$/i, '');
         shareLinkInput.value = url;
         openShareLink.href = url;
+        if (data.permanent) {
+            shareExpiry.textContent = '有效期：永久有效';
+            shareTip.textContent = '永久有效 · 打开链接即可直接播放这首歌';
+        } else {
+            let until = '';
+            if (data.expiresAt) {
+                const d = new Date(data.expiresAt * 1000);
+                const p = n => String(n).padStart(2, '0');
+                until = `（至 ${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}）`;
+            }
+            shareExpiry.textContent = `有效期：7 天${until}`;
+            shareTip.textContent = '7 天内有效 · 打开链接即可直接播放这首歌';
+        }
         copyShareLinkBtn.textContent = '复制';
-        shareModal.classList.add('active');
+        copyShareLinkBtn.disabled = false;
         shareLinkInput.focus();
         shareLinkInput.select();
         try {
@@ -1057,9 +1084,28 @@ async function shareFile(filename) {
             copyShareLinkBtn.textContent = '已复制';
         } catch (_) {}
     } catch (e) {
-        alert('生成分享链接失败: ' + e.message);
+        if (seq !== shareReqSeq) return;
+        shareLinkInput.value = '';
+        shareTip.textContent = '生成失败：' + e.message;
+        copyShareLinkBtn.textContent = '复制';
+        copyShareLinkBtn.disabled = false;
     }
 }
+
+async function shareFile(filename) {
+    shareCurrentFilename = filename;
+    sharePermanent.checked = false;
+    shareReqSeq++;
+    shareTrackName.textContent = filename.replace(/\.(mp3|m4a)$/i, '');
+    shareLinkInput.value = '';
+    copyShareLinkBtn.textContent = '复制';
+    shareTip.textContent = '打开链接即可在页面直接播放这首歌';
+    shareExpiry.textContent = '';
+    shareModal.classList.add('active');
+    await generateShareForCurrent();
+}
+
+sharePermanent.addEventListener('change', () => { generateShareForCurrent(); });
 
 copyShareLinkBtn.addEventListener('click', async () => {
     shareLinkInput.select();
