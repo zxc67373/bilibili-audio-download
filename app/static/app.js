@@ -113,6 +113,7 @@ let userPlaylists = [];
 // 歌词状态
 let currentLyrics = '';       // ASR 转写的纯文本歌词
 let lyricsVisible = true;
+let currentTrackName = '';     // 当前播放歌曲文件名（清空歌词用）
 
 // 播放模式与倍速
 const PLAY_MODES = [
@@ -616,6 +617,26 @@ function toggleLyrics() {
     // 展开后不自动滚动，仅保留当前行高亮
 }
 
+// 清空当前歌曲的歌词
+async function clearLyrics() {
+    if (!currentTrackName) return;
+    const title = currentTrackName.replace(/\.(mp3|m4a)$/i, '');
+    if (!confirm(`清空「${title}」的歌词？`)) return;
+    try {
+        const resp = await fetch(api(`/lyrics/${encodeURIComponent(currentTrackName)}`), { method: 'DELETE' });
+        const data = await resp.json();
+        if (!resp.ok) throw new Error(data.detail || '清空失败');
+        currentLyrics = '';
+        lyricsContent.innerHTML = '';
+        lyricsSection.classList.remove('visible');
+        await loadFiles();
+        alert(data.removed ? '歌词已清空' : '这首歌没有歌词');
+    } catch (e) {
+        console.error('清空歌词失败:', e);
+        alert('清空歌词失败: ' + e.message);
+    }
+}
+
 // 手动触发 ASR 歌词转写
 async function generateLyrics(filename, btn) {
     if (btn.disabled) return;
@@ -679,6 +700,7 @@ function playTrack(index) {
 
     currentIndex = index;
     const file = currentPlaylist[index];
+    currentTrackName = file.name;
     const audioSrc = `/download/${encodeURIComponent(file.name)}`;
 
     audioPlayer.src = audioSrc;
@@ -1124,6 +1146,7 @@ shareModal.addEventListener('click', (e) => {
 
 window.shareFile = shareFile;
 window.deleteFile = deleteFile;
+window.clearLyrics = clearLyrics;
 window.deletePlaylist = deletePlaylist;
 window.renamePlaylist = renamePlaylist;
 window.playPlaylist = playPlaylist;

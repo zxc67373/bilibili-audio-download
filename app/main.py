@@ -1099,6 +1099,21 @@ async def generate_lyrics(filename: str, request: Request = None):
         return {"success": False, "lyrics": None, "message": f"转写失败: {str(e)[:80]}"}
 
 
+@app.delete("/lyrics/{filename}")
+async def delete_lyrics(filename: str, request: Request = None):
+    """清空指定音频的歌词文件（.lrc）"""
+    clean = re.sub(r'\.\.[/\\]', '', filename or '')
+    clean = clean.replace("/", "").replace("\\", "")
+    stem = Path(clean).stem
+    lrc_path = DOWNLOADS_DIR / (stem + ".lrc")
+    removed = False
+    if lrc_path.exists():
+        lrc_path.unlink()
+        removed = True
+    logger.info(f"[lyrics] 清空歌词: {stem}.lrc removed={removed}")
+    return {"success": True, "removed": removed, "message": "歌词已清空" if removed else "没有歌词可清空"}
+
+
 @app.delete("/files/{filename}")
 async def delete_file(filename: str, request: Request = None):
     """删除文件"""

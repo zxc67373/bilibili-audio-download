@@ -145,11 +145,14 @@
 <section class="lyrics-section" id="lyricsSection">
     <div class="lyrics-header">
         <span>歌词</span>
-        <button type="button" class="lyrics-collapse-btn" id="lyricsCollapseBtn" onclick="toggleLyrics()" title="收起/展开歌词" aria-label="收起或展开歌词">
+        <div class="lyrics-actions">
+            <button type="button" class="lyrics-clear-btn" id="clearLyricsBtn" onclick="clearLyrics()" title="清空当前歌曲歌词">清空</button>
+            <button type="button" class="lyrics-collapse-btn" id="lyricsCollapseBtn" onclick="toggleLyrics()" title="收起/展开歌词" aria-label="收起或展开歌词">
             <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
                 <path d="M6 15l6-6 6 6"/>
             </svg>
-        </button>
+            </button>
+        </div>
     </div>
     <div class="lyrics-content" id="lyricsContent"></div>
 </section>

@@ -452,6 +452,13 @@ a:hover { text-decoration: underline; }
     font-size: 14px; font-weight: 700; letter-spacing: .06em;
     flex: 0 0 auto;
 }
+.lyrics-actions { display: flex; align-items: center; gap: 6px; }
+.lyrics-clear-btn {
+    border: 1px solid var(--line); background: transparent; color: var(--muted);
+    font-size: 11px; line-height: 1; padding: 4px 7px; border-radius: 6px;
+    font-family: var(--font-ui); font-weight: 400; letter-spacing: 0;
+}
+.lyrics-clear-btn:hover { color: var(--red); border-color: rgba(224, 108, 92, .5); }
 .lyrics-collapse-btn {
     width: 24px; height: 24px; border-radius: 7px;
     border: 1px solid var(--line); background: transparent; color: var(--muted);
