@@ -426,6 +426,7 @@ a:hover { text-decoration: underline; }
 }
 .file-actions a:hover, .file-actions button:hover { border-color: var(--line-strong); color: var(--text); }
 .file-actions .lyrics-btn:hover { border-color: var(--amber); color: var(--amber-2); }
+.file-actions .lyrics-btn.done { border-color: rgba(242, 196, 109, .45); color: var(--amber-2); }
 .file-actions button:last-child:hover { border-color: rgba(224, 108, 92, .6); color: #f0a095; }
 
 /* ================= 歌词抽屉 ================= */
@@ -598,6 +599,29 @@ input[type="range"].volume-slider::-moz-range-track { background: transparent; }
 .player-volume { display: flex; align-items: center; justify-content: flex-end; gap: 8px; min-width: 0; }
 .volume-icon { width: 17px; height: 17px; color: var(--muted); flex: 0 0 auto; }
 .volume-track { width: min(100px, 100%); }
+
+/* 多选歌曲底部操作条（固定在播放条上方，选歌后无需回到顶部） */
+.selection-bar {
+    position: fixed; left: 50%; bottom: calc(var(--dock-h) + 14px);
+    transform: translateX(-50%);
+    display: none; align-items: center; gap: 10px;
+    max-width: calc(100vw - 24px);
+    padding: 8px 10px 8px 16px;
+    background: rgba(15, 21, 34, .96);
+    border: 1px solid var(--line-strong);
+    border-radius: 999px;
+    box-shadow: 0 12px 36px rgba(0, 0, 0, .45);
+    backdrop-filter: blur(12px);
+    z-index: 76;
+    font-size: 12.5px; color: var(--text-2); white-space: nowrap;
+}
+.selection-bar.show { display: flex; }
+.selection-bar .add-playlist-btn { padding: 6px 12px; }
+.selection-clear-btn {
+    border: 1px solid var(--line); background: transparent; color: var(--muted);
+    border-radius: 8px; padding: 6px 10px; font-size: 12px;
+}
+.selection-clear-btn:hover { color: var(--text); border-color: var(--line-strong); }
 
 /* ================= 模态框 ================= */
 .modal-overlay {

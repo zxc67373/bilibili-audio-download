@@ -593,14 +593,12 @@ class Downloader:
 
     def fetch_lyrics(self, title: str, uploader: str,
                      audio_path: Optional[Path] = None) -> Optional[str]:
-        """获取歌词 / 字幕：在线歌词库 → 文本模型 → ASR 兜底
+        """获取歌词 / 字幕：网络搜索 + AI 分析 → AI 直接回答 → ASR 兜底
 
-        1. deepseek-v4.1-flash 分析文件名：判断是歌曲 / 电影 / 课程，提取歌名、歌手，
-           并识别是否为翻唱、方言、改词等非原版（variant）。
-        2. 歌曲（原版）：先查在线歌词库（酷狗/网易云）并校验标题、歌手与歌词时长覆盖；
-           找不到再让 deepseek-v4.1-flash 依据知识给出歌词（不确定则 NO_LYRICS）。
-        3. 翻唱/方言版、电影、课程等：直接走 mimo-v2.6-pro 的音频转写
-           （歌曲用歌词提示词，电影/课程用对白/字幕提示词）。
+        1. deepseek-v4.1-flash 分析文件名：歌曲 / 电影 / 课程，提取标题、作者、是否非原版；
+        2. 网络搜索（Bing）获取歌词/字幕网页，deepseek-v4.1-flash-fast 从检索结果中提取正文；
+        3. 仍拿不到则直接问 AI（不确定时要求返回 NO_LYRICS，不编造）；
+        4. 最后用 mimo-v2.6-pro 音频模型转写（歌曲=歌词提示词，电影/课程=对白字幕提示词）。
         """
         if not audio_path or not Path(audio_path).exists():
             return None
@@ -612,20 +610,20 @@ class Downloader:
             meta = {"kind": "song", "title": path.stem, "artist": "", "variant": False}
         kind = meta.get("kind") or "song"
         clean_title = meta.get("title") or path.stem
-        artist = meta.get("artist") or ""
 
-        if kind == "song" and not meta.get("variant"):
-            duration = self._get_duration(path)
-            text = self._fetch_online_lyrics(clean_title, artist, duration)
-            if text:
-                logger.info(f"歌词命中在线歌词库（{clean_title} - {artist or '未知歌手'}）")
-                return text
-            text = self._ask_llm_lyrics(meta)
-            if text:
-                logger.info(f"歌词由模型知识返回（{clean_title} - {artist or '未知歌手'}）")
-                return text
-        elif kind == "song":
-            logger.info(f"识别为非原版歌曲（{path.stem}），跳过在线歌词/模型，直接 ASR")
+        try:
+            text = self._search_web_for_media(meta, path.stem)
+        except Exception as e:
+            logger.warning(f"网络搜索歌词/字幕失败: {e}")
+            text = None
+        if text:
+            logger.info(f"歌词/字幕来自网络搜索 + AI 整理: {clean_title}")
+            return text
+
+        text = self._ask_llm_lyrics(meta)
+        if text:
+            logger.info(f"歌词/字幕由 AI 直接回答: {clean_title}")
+            return text
 
         return self._lyrics_from_asr(path, clean_title, kind=kind)
 
@@ -645,176 +643,208 @@ class Downloader:
     def _norm_text(s: str) -> str:
         return re.sub(r'[^\w一-鿿]+', '', (s or '').lower())
 
-    @staticmethod
-    def _parse_lrc_lyrics(raw: str):
-        """把 LRC 行转成纯文本歌词，返回 (文本, 最后时间戳秒)"""
-        lines = []
-        last_ts = 0.0
-        for line in (raw or '').lstrip('\ufeff').splitlines():
-            line = line.lstrip('\ufeff').strip()
-            if not line:
-                continue
-            if re.match(r'^\[(?:ti|ar|al|by|offset|hash|qq|total|id|sign|length|re|ve|au|kana):', line, re.I):
-                continue
-            if re.match(r'^\[[a-zA-Z]+:.*\]$', line):
-                continue
-            for m in re.finditer(r'\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?\]', line):
-                ts = int(m.group(1)) * 60 + int(m.group(2))
-                if m.group(3):
-                    ms = m.group(3)
-                    ts += float('0.' + (ms if len(ms) == 3 else ms.ljust(3, '0')[:3]))
-                last_ts = max(last_ts, ts)
-            text = re.sub(r'\[[0-9]{1,3}:[0-9]{2}(?:[.:][0-9]{1,3})?\]', '', line).strip()
-            if re.match(r'^\[[a-zA-Z]+:', text):
-                continue
-            text = re.sub(r'\s+', ' ', text).strip()
-            if not text:
-                continue
-            if re.match(r'^(?:作词|作曲|编曲|制作人|监制|出品|发行|录音|混音|母带|和声|吉他|贝斯|鼓|键盘|弦乐|企划|OP|SP|词|曲)\s*[:：]', text, re.I):
-                continue
-            lines.append(text)
-        if not lines:
-            return None, 0.0
-        text = '\n'.join(lines).strip()
-        if len(text) < 8:
-            return None, last_ts
-        if re.search(r'纯音乐.{0,4}(请欣赏|没有填词)', text):
-            return None, last_ts
-        if re.search(r'(?:BPM|Beat说明|如需分轨|调式|调号)[:：]', text):
-            return None, last_ts
-        return text, last_ts
-
-    @staticmethod
-    def _lyrics_coverage_ok(last_ts: float, duration: float) -> bool:
-        """长音频要求歌词时间轴覆盖至少约 55%，且必须带时间轴；否则可能是片段或无关文本"""
-        if duration and duration >= 60:
-            if last_ts <= 0:
-                return False
-            if last_ts < duration * 0.55:
-                return False
-        return True
-
-    def _fetch_kugou_lyrics(self, title: str, artist: str, duration: float = 0.0) -> Optional[str]:
+    def _web_search(self, query: str, count: int = 6) -> list:
+        """用 Bing HTML 搜索结果，返回 [{title,url,snippet}]"""
         import requests
-        import base64
-        try:
-            import urllib3
-            urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
-        except Exception:
-            pass
+        import html as html_mod
         headers = {
-            'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 14_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148',
-            'Referer': 'https://m.kugou.com/',
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
+                          '(KHTML, like Gecko) Chrome/120.0 Safari/537.36',
+            'Accept-Language': 'zh-CN,zh;q=0.9',
         }
-        nt, na = self._norm_text(title), self._norm_text(artist)
-        if not nt:
-            return None
         try:
-            r = requests.get('https://mobilecdn.kugou.com/api/v3/search/song',
-                             params={'format': 'json', 'keyword': f'{title} {artist}'.strip(),
-                                     'page': 1, 'pagesize': 5},
-                             headers=headers, timeout=15, verify=False)
-            infos = (r.json().get('data') or {}).get('info') or []
-        except Exception as e:
-            logger.info(f"酷狗搜索失败: {e}")
-            return None
-        matched = []
-        for x in infos:
-            fn = self._norm_text(x.get('filename') or '')
-            if nt not in fn:
-                continue
-            if na and na not in fn:
-                continue
-            matched.append(x)
-        if not matched:
-            return None
-        if duration:
-            matched.sort(key=lambda x: abs(float(x.get('duration') or 0) - duration))
-        attempts = 0
-        for item in matched[:3]:
-            dur_i = int(float(item.get('duration') or 0))
-            keywords = []
-            for kw in (f'{title} {artist} {dur_i}'.strip(), f'{title} {artist}'.strip(), title):
-                if kw and kw not in keywords:
-                    keywords.append(kw)
-            for kw in keywords:
-                try:
-                    rr = requests.get('https://krcs.kugou.com/search',
-                                      params={'ver': 1, 'man': 'yes', 'client': 'mobi', 'keyword': kw},
-                                      headers=headers, timeout=15, verify=False)
-                    cands = rr.json().get('candidates') or []
-                except Exception:
-                    cands = []
-                for c in cands[:6]:
-                    attempts += 1
-                    if attempts > 12:
-                        return None
-                    csong = self._norm_text(c.get('song') or '')
-                    csinger = self._norm_text(c.get('singer') or '')
-                    if nt and nt not in csong and csong not in nt:
-                        continue
-                    if na and na not in csinger and na not in csong and na not in self._norm_text((c.get('song') or '') + (c.get('singer') or '')):
-                        continue
-                    try:
-                        dd = requests.get('https://lyrics.kugou.com/download',
-                                          params={'ver': 1, 'client': 'pc', 'id': c.get('id'),
-                                                  'accesskey': c.get('accesskey'), 'fmt': 'lrc', 'charset': 'utf8'},
-                                          headers=headers, timeout=15, verify=False)
-                        content = (dd.json() or {}).get('content')
-                        if not content:
-                            continue
-                        raw = base64.b64decode(content).decode('utf-8', 'ignore')
-                    except Exception:
-                        continue
-                    text, last_ts = self._parse_lrc_lyrics(raw)
-                    if text and self._lyrics_coverage_ok(last_ts, duration):
-                        return text
-        return None
-
-    def _fetch_netease_lyrics(self, title: str, artist: str, duration: float = 0.0) -> Optional[str]:
-        import requests
-        headers = {
-            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120 Safari/537.36',
-            'Referer': 'https://music.163.com/',
-        }
-        nt, na = self._norm_text(title), self._norm_text(artist)
-        if not nt:
-            return None
-        try:
-            r = requests.get('https://music.163.com/api/search/get/web',
-                             params={'s': f'{title} {artist}'.strip(), 'type': 1, 'limit': 10, 'offset': 0},
+            r = requests.get('https://www.bing.com/search',
+                             params={'q': query, 'setlang': 'zh-CN', 'count': count},
                              headers=headers, timeout=15)
-            songs = (r.json().get('result') or {}).get('songs') or []
+            if r.status_code != 200:
+                return []
+            items = re.findall(r'<li class="b_algo".*?</li>', r.text, re.S)
         except Exception as e:
-            logger.info(f"网易云歌词搜索失败: {e}")
-            return None
-        for song in songs[:8]:
-            sn = self._norm_text(song.get('name') or '')
-            if nt not in sn and sn not in nt:
+            logger.info(f"网络搜索失败（{query}）: {e}")
+            return []
+        out = []
+        for it in items:
+            m = re.search(r'<h2[^>]*>\s*<a[^>]+href="([^"]+)"[^>]*>(.*?)</a>', it, re.S)
+            if not m:
                 continue
-            singers = self._norm_text(' '.join(a.get('name') or '' for a in (song.get('artists') or [])))
-            if na:
-                if na not in singers and na not in sn:
-                    continue
-            elif sn != nt:
-                continue
+            link = html_mod.unescape(m.group(1))
+            title = html_mod.unescape(re.sub(r'<[^>]+>', '', m.group(2))).strip()
+            sn = re.search(r'<p[^>]*>(.*?)</p>', it, re.S)
+            snippet = html_mod.unescape(re.sub(r'<[^>]+>', ' ', sn.group(1))).strip() if sn else ''
+            snippet = re.sub(r'\s+', ' ', snippet)
+            if link.startswith('http'):
+                out.append({'title': title, 'url': link, 'snippet': snippet})
+            if len(out) >= count:
+                break
+        return out
+
+    def _fetch_page_text(self, url: str, max_chars: int = 5000) -> str:
+        import requests
+        import html as html_mod
+        if not url or not url.startswith('http'):
+            return ''
+        headers = {
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
+                          '(KHTML, like Gecko) Chrome/120.0 Safari/537.36',
+            'Accept-Language': 'zh-CN,zh;q=0.9',
+        }
+        try:
+            r = requests.get(url, headers=headers, timeout=8, allow_redirects=True)
+            if r.status_code != 200:
+                return ''
+            ct = (r.headers.get('content-type') or '').lower()
+            if ct and 'html' not in ct and 'text' not in ct:
+                return ''
+            r.encoding = r.apparent_encoding or 'utf-8'
+            s = r.text
+            s = re.sub(r'<script.*?</script>|<style.*?</style>|<noscript.*?</noscript>',
+                       ' ', s, flags=re.S | re.I)
+            text = html_mod.unescape(re.sub(r'<[^>]+>', '\n', s))
+            lines = []
+            for x in text.splitlines():
+                x = re.sub(r'\s+', ' ', x).strip()
+                if x:
+                    lines.append(x)
+            return '\n'.join(lines)[:max_chars]
+        except Exception:
+            return ''
+
+    def _fetch_baidu_search_text(self, query: str, max_chars: int = 12000) -> str:
+        """移动版百度网页搜索，返回去掉标签后的搜索结果文本（Bing 搜不到歌词时兜底）"""
+        import requests
+        import html as html_mod
+        mh = {
+            'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) '
+                          'AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.0 '
+                          'Mobile/15E148 Safari/604.1',
+            'Accept-Language': 'zh-CN,zh;q=0.9',
+        }
+        try:
+            sess = requests.Session()
+            sess.headers.update(mh)
             try:
-                lr = requests.get('https://music.163.com/api/song/lyric',
-                                  params={'id': song.get('id'), 'lv': -1, 'kv': -1, 'tv': -1},
-                                  headers=headers, timeout=15)
-                raw = ((lr.json().get('lrc') or {}).get('lyric') or '')
+                sess.get('https://m.baidu.com/', timeout=8)
             except Exception:
+                pass
+            r = sess.get('https://m.baidu.com/s', params={'wd': query},
+                         headers={'Referer': 'https://m.baidu.com/'}, timeout=15)
+            if r.status_code != 200:
+                return ''
+            r.encoding = 'utf-8'
+            raw = re.sub(r'<script.*?</script>|<style.*?</style>', ' ', r.text, flags=re.S | re.I)
+            text = html_mod.unescape(re.sub(r'<[^>]+>', '\n', raw))
+            lines = []
+            for x in text.splitlines():
+                x = re.sub(r'\s+', ' ', x).strip()
+                if x:
+                    lines.append(x)
+            return '\n'.join(lines)[:max_chars]
+        except Exception as e:
+            logger.info(f"百度搜索失败（{query}）: {e}")
+            return ''
+
+    def _validate_ai_media_text(self, reply: Optional[str], kind: str) -> Optional[str]:
+        if not reply:
+            return None
+        text = reply.strip()
+        if not text or 'NO_LYRICS' in text.upper():
+            return None
+        if any(k in text[:80] for k in ('无法提供', '无法确认', '抱歉', '不能提供', '我这里没有', '没有找到')):
+            return None
+        text = re.sub(r'^```[a-zA-Z]*\s*', '', text)
+        text = re.sub(r'\s*```$', '', text).strip()
+        # 过滤网页残留的注音符号/导航/站点名等无关行
+        cleaned = []
+        for line in text.splitlines():
+            l = line.strip()
+            if not l:
                 continue
-            text, last_ts = self._parse_lrc_lyrics(raw)
-            if text and self._lyrics_coverage_ok(last_ts, duration):
+            if re.fullmatch(r'[\u3100-\u312f\u31a0-\u31bf\s·…._-]+', l):
+                continue
+            if len(l) <= 20 and any(k in l for k in ('歌词网', '全网歌词大全', '首页', '导航', '-->', '登录', '注册')):
+                continue
+            cleaned.append(l)
+        text = '\n'.join(cleaned).strip()
+        min_len = 12 if kind in ('movie', 'course', 'other') else 20
+        if len(text) < min_len:
+            return None
+        return text
+
+    def _search_web_for_media(self, meta: dict, stem: str) -> Optional[str]:
+        kind = meta.get('kind') or 'song'
+        title = meta.get('title') or stem
+        artist = meta.get('artist') or ''
+        variant = bool(meta.get('variant'))
+
+        if kind == 'song':
+            queries = []
+            if variant:
+                queries.append(f'"{stem}" 歌词')
+                queries.append(f'"{title}" 歌词')
+            else:
+                queries.append(f'"{title}" 歌词')
+                if artist:
+                    queries.append(f'"{title}" {artist} 歌词')
+        else:
+            queries = [f'"{title}" 字幕', f'"{title}" 台词 字幕', f'{title} 字幕']
+
+        seen_urls = set()
+        for query in queries[:2]:
+            results = self._web_search(query, count=5)
+            if not results:
+                continue
+            parts = []
+            for idx, r in enumerate(results[:3]):
+                if r['url'] in seen_urls:
+                    continue
+                seen_urls.add(r['url'])
+                page_text = self._fetch_page_text(r['url'], max_chars=4500)
+                chunk = f"【结果{idx + 1}】{r['title']}\n链接：{r['url']}\n摘要：{r['snippet']}"
+                if page_text:
+                    chunk += f"\n网页正文：\n{page_text}"
+                parts.append(chunk)
+            if not parts:
+                continue
+            context = '\n\n'.join(parts)[:14000]
+            if kind == 'song':
+                target = f"歌曲《{title}》{('（' + artist + '）') if artist else ''}的完整歌词"
+                note = '如果搜索文本中只有零散歌词片段、没有完整或大部分歌词，只输出 NO_LYRICS。'
+            else:
+                target = f"《{title}》的字幕/对白文本"
+                note = '如果搜索文本中没有完整或大部分字幕/对白内容，只输出 NO_LYRICS。'
+            prompt = (
+                f"请根据下面提供的网络搜索结果，整理出{target}。\n"
+                "要求：只输出正文，逐行排列；去掉网站导航、广告、版权声明、标题、歌手/作词等附加信息；"
+                "不要解释，不要编造。" + note + "\n\n" + context
+            )
+            reply = self._opencode_chat('deepseek-v4.1-flash-fast', prompt, timeout=60,
+                                        session='music-lyrics-web')
+            text = self._validate_ai_media_text(reply, kind)
+            if text:
+                return text
+
+        # Bing 某些中文歌名搜索异常时，用移动版百度搜索文本兜底，再交给 AI 提取
+        for query in queries[:2]:
+            baidu_text = self._fetch_baidu_search_text(query, max_chars=10000)
+            if len(baidu_text) < 80:
+                continue
+            if kind == 'song':
+                target = f"歌曲《{title}》{('（' + artist + '）') if artist else ''}的完整歌词"
+                note = '如果搜索文本中只有零散歌词片段、没有完整或大部分歌词，只输出 NO_LYRICS。'
+            else:
+                target = f"《{title}》的字幕/对白文本"
+                note = '如果搜索文本中没有完整或大部分字幕/对白内容，只输出 NO_LYRICS。'
+            prompt = (
+                f"请根据下面提供的搜索结果文本，整理出{target}。\n"
+                "要求：只输出正文，逐行排列；去掉网站导航、广告、版权声明、标题、歌手/作词、注音符号等附加信息；"
+                "不要解释，不要编造。" + note + "\n\n" + baidu_text
+            )
+            reply = self._opencode_chat('deepseek-v4.1-flash-fast', prompt, timeout=60,
+                                        session='music-lyrics-web')
+            text = self._validate_ai_media_text(reply, kind)
+            if text:
                 return text
         return None
-
-    def _fetch_online_lyrics(self, title: str, artist: str, duration: float = 0.0) -> Optional[str]:
-        text = self._fetch_kugou_lyrics(title, artist, duration)
-        if text:
-            return text
-        return self._fetch_netease_lyrics(title, artist, duration)
 
     def _opencode_chat(self, model: str, prompt: str, timeout: int = 60,
                        session: str = "music-lyrics") -> Optional[str]:
@@ -877,28 +907,32 @@ class Downloader:
         return meta
 
     def _ask_llm_lyrics(self, meta: dict) -> Optional[str]:
+        kind = meta.get('kind') or 'song'
         title = meta.get('title') or ''
         artist = meta.get('artist') or ''
         if not title:
             return None
-        prompt = (
-            f"请根据你的知识给出歌曲《{title}》{('（' + artist + '）') if artist else ''}的完整歌词。\n"
-            "只输出歌词正文，每句一行；不要解释、不要加标题或说明。\n"
-            "如果你无法确认完整准确的歌词，只输出 NO_LYRICS，不要编造。"
-        )
-        reply = self._opencode_chat("deepseek-v4.1-flash", prompt, timeout=60, session="music-lyrics-model")
-        if not reply:
-            return None
-        text = reply.strip()
-        if not text or 'NO_LYRICS' in text.upper():
-            return None
-        if any(k in text for k in ('无法提供', '无法确认', '抱歉', '不能提供', '版权')):
-            return None
-        text = re.sub(r'^```[a-zA-Z]*\s*', '', text)
-        text = re.sub(r'\s*```$', '', text).strip()
-        if len(text) < 30:
-            return None
-        return text
+        if kind == 'song':
+            if meta.get('variant'):
+                prompt = (
+                    f"这是歌曲《{title}》的翻唱/方言/改词/混音版本。请根据你的知识给出这个版本的完整歌词；"
+                    "如果无法确认该版本的准确歌词，只输出 NO_LYRICS，不要用原版歌词代替。"
+                )
+            else:
+                prompt = (
+                    f"请根据你的知识给出歌曲《{title}》"
+                    f"{('（' + artist + '）') if artist else ''}的完整歌词。\n"
+                    "只输出歌词正文，每句一行；不要解释、不要加标题或说明；"
+                    "如果无法确认完整准确歌词，只输出 NO_LYRICS，不要编造。"
+                )
+        else:
+            prompt = (
+                f"请根据你的知识给出《{title}》的字幕/对白文本。"
+                "只输出正文，不要解释；如果无法确认完整字幕，只输出 NO_LYRICS，不要编造。"
+            )
+        reply = self._opencode_chat("deepseek-v4.1-flash-fast", prompt, timeout=60,
+                                    session="music-lyrics-model")
+        return self._validate_ai_media_text(reply, kind)
 
     def _lyrics_from_asr(self, audio_path: Path, title: str, kind: str = "song") -> Optional[str]:
         """使用 opencode mimo-v2.6-pro 做音频转写（歌曲转歌词，电影/课程转对白字幕）"""

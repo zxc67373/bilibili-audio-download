@@ -63,6 +63,10 @@ const newPlaylistName = document.getElementById('newPlaylistName');
 const createPlaylistBtn = document.getElementById('createPlaylistBtn');
 const addToPlaylistBtn = document.getElementById('addToPlaylistBtn');
 const selectAllCheckbox = document.getElementById('selectAll');
+const selectionBar = document.getElementById('selectionBar');
+const selectionCount = document.getElementById('selectionCount');
+const selectionAddBtn = document.getElementById('selectionAddBtn');
+const selectionClearBtn = document.getElementById('selectionClearBtn');
 
 // 模态框元素
 const playlistModal = document.getElementById('playlistModal');
@@ -383,11 +387,17 @@ function getSelectedSongs() {
     return songs;
 }
 
-// 更新多选按钮显示
+// 更新多选按钮显示（顶部按钮 + 悬浮在播放条上方的操作条）
 function updateAddToPlaylistBtn() {
     const selected = getSelectedSongs();
-    addToPlaylistBtn.style.display = selected.length > 0 ? 'inline-block' : 'none';
-    addToPlaylistBtn.textContent = `添加到歌单 (${selected.length})`;
+    const n = selected.length;
+    addToPlaylistBtn.style.display = n > 0 ? 'inline-block' : 'none';
+    addToPlaylistBtn.textContent = `添加到歌单 (${n})`;
+    if (selectionBar) {
+        selectionBar.classList.toggle('show', n > 0);
+        if (selectionCount) selectionCount.textContent = `已选 ${n} 首`;
+        if (selectionAddBtn) selectionAddBtn.textContent = `添加到歌单 (${n})`;
+    }
 }
 
 // 渲染文件列表（带多选）
@@ -406,7 +416,7 @@ function renderFilesList() {
                     </div>
                 </div>
                 <div class="file-actions">
-                    <button class="lyrics-btn" onclick="event.stopPropagation(); generateLyrics('${file.name.replace(/'/g, "\\'")}', this)" title="获取歌词/字幕（在线歌词库/模型/ASR）">歌词</button>
+                    <button class="lyrics-btn${file.has_lyrics ? ' done' : ''}" onclick="event.stopPropagation(); generateLyrics('${file.name.replace(/'/g, "\\'")}', this)" title="获取歌词/字幕（网络搜索 + AI / ASR）">${file.has_lyrics ? '歌词 ✓' : '歌词'}</button>
                     <a href="${api(`/download/${encodeURIComponent(file.name)}`)}" onclick="event.stopPropagation()" download>下载</a>
                     <button class="share-btn" onclick="event.stopPropagation(); shareFile('${file.name.replace(/'/g, "\\'")}')">分享</button>
                     <button onclick="event.stopPropagation(); deleteFile('${file.name.replace(/'/g, "\\'")}')">删除</button>
@@ -414,6 +424,7 @@ function renderFilesList() {
             </div>
         `).join('');
 
+        selectAllCheckbox.checked = false;
         // 添加点击播放事件
         document.querySelectorAll('.file-item').forEach(item => {
             item.addEventListener('click', (e) => {
@@ -426,6 +437,7 @@ function renderFilesList() {
     } else {
         filesList.innerHTML = '<div class="empty-state">暂无已下载文件</div>';
     }
+    updateAddToPlaylistBtn();
 }
 
 // 全选功能
@@ -443,6 +455,16 @@ createPlaylistBtn.addEventListener('click', () => {
     if (createPlaylist(name)) {
         newPlaylistName.value = '';
     }
+});
+
+// 底部悬浮操作条：添加 / 取消选择
+selectionAddBtn.addEventListener('click', () => {
+    if (addToPlaylistBtn.style.display !== 'none') addToPlaylistBtn.click();
+});
+selectionClearBtn.addEventListener('click', () => {
+    selectAllCheckbox.checked = false;
+    filesList.querySelectorAll('.file-checkbox').forEach(cb => { cb.checked = false; });
+    updateAddToPlaylistBtn();
 });
 
 // 添加到歌单按钮 - 显示模态框
@@ -600,6 +622,10 @@ async function loadLyrics(filename) {
             lyricsSection.classList.add('visible');
             if (!lyricsVisible) {
                 lyricsContent.classList.add('collapsed');
+                lyricsCollapseBtn.classList.add('collapsed');
+            } else {
+                lyricsContent.classList.remove('collapsed');
+                lyricsCollapseBtn.classList.remove('collapsed');
             }
         }
     } catch (e) {
@@ -663,6 +689,13 @@ async function generateLyrics(filename, btn) {
             btn.classList.add('done');
             // 刷新文件列表以更新歌词状态
             await loadFiles();
+            // 如果是当前播放歌曲（或还没选歌），直接刷新并打开歌词面板，无需手动刷新
+            if (filename === currentTrackName || !currentTrackName) {
+                lyricsVisible = true;
+                lyricsContent.classList.remove('collapsed');
+                lyricsCollapseBtn.classList.remove('collapsed');
+                await loadLyrics(filename);
+            }
         } else {
             alert(data.message || '转写失败');
             btn.textContent = original;
