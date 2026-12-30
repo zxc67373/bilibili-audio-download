@@ -3,221 +3,244 @@
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Bilibili 音频下载器</title>
+    <meta name="theme-color" content="#080c14">
+    <title>千千静听 · Bilibili 音频收藏</title>
+    <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24'%3E%3Ccircle cx='12' cy='12' r='11' fill='%23080c14'/%3E%3Ccircle cx='12' cy='12' r='6' fill='none' stroke='%23f2c46d' stroke-width='2'/%3E%3Ccircle cx='12' cy='12' r='2' fill='%23f2c46d'/%3E%3C/svg%3E">
     <link rel="stylesheet" href="/static/style.css">
 </head>
 <body>
-    <div class="container">
-        <header>
-            <div class="logo">
-                <span class="logo-icon">🎵</span>
-                <h1>Bilibili 音频下载器</h1>
-            </div>
-            <p class="subtitle">从视频中提取音频，保存为 MP3</p>
-        </header>
+<div class="app">
+    <!-- ========== 左侧边栏 ========== -->
+    <aside class="sidebar">
+        <div class="brand">
+            <span class="brand-mark" aria-hidden="true">
+                <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8">
+                    <circle cx="12" cy="12" r="9"/>
+                    <circle cx="12" cy="12" r="2.6" fill="currentColor" stroke="none"/>
+                    <path d="M12 3v3M12 18v3M3 12h3M18 12h3" stroke-linecap="round"/>
+                </svg>
+            </span>
+            <span class="brand-text">
+                <strong>千千静听</strong>
+                <small>Bilibili 音频收藏</small>
+            </span>
+        </div>
 
-        <main class="main-layout">
-            <!-- 左侧：下载 + 播放器 -->
-            <div class="left-column">
-                <div class="download-section">
-                    <form id="downloadForm">
-                        <div class="input-wrapper">
-                            <input
-                                type="text"
-                                id="urlInput"
-                                name="url"
-                                placeholder="请输入 Bilibili 视频链接..."
-                                required
-                            >
-                            <button type="submit" id="downloadBtn">
-                                <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                                    <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/>
-                                    <polyline points="7 10 12 15 17 10"/>
-                                    <line x1="12" y1="15" x2="12" y2="3"/>
-                                </svg>
-                                <span class="btn-text">开始下载</span>
-                                <span class="btn-loading" style="display: none;">处理中...</span>
-                            </button>
-                        </div>
-                    </form>
-
-                    <!-- 搜索功能 -->
-                    <div class="search-section">
-                        <div class="search-input-group">
-                            <input
-                                type="text"
-                                id="searchInput"
-                                placeholder="搜索 Bilibili 视频..."
-                            >
-                            <button type="button" id="searchBtn" class="search-mode-btn active" data-mode="video">搜视频</button>
-                            <button type="button" id="searchAuthorBtn" class="search-mode-btn" data-mode="author">搜作者</button>
-                        </div>
-                        <div class="search-results" id="searchResults"></div>
-                        <button type="button" class="search-load-more" id="searchLoadMore" style="display:none">加载更多</button>
-                    </div>
-
-                    <div class="progress-container" id="progressContainer" style="display: none;">
-                        <div class="progress-header">
-                            <div class="progress-status">
-                                <div class="status-dot"></div>
-                                <span id="progressText">准备中...</span>
-                            </div>
-                            <span id="progressPercent">0%</span>
-                        </div>
-                        <div class="progress-bar">
-                            <div class="progress-fill" id="progressFill"></div>
-                            <div class="progress-glow"></div>
-                        </div>
-                    </div>
-
-                    <div class="result-container" id="resultContainer" style="display: none;">
-                        <div class="success-icon">✓</div>
-                        <div class="success-content">
-                            <span id="successText">下载完成!</span>
-                            <a id="downloadLink" href="#" download>点击下载</a>
-                        </div>
-                    </div>
-
-                    <div class="error-container" id="errorContainer" style="display: none;">
-                        <span class="error-icon">✕</span>
-                        <span id="errorText">下载失败</span>
-                    </div>
-                </div>
-
-                <div class="player-section" id="playerSection">
-                    <div class="player-vinyl" id="playerVinyl">
-                        <div class="vinyl-record" id="vinylRecord">
-                            <div class="vinyl-cover-default">
-                                <svg viewBox="0 0 24 24" fill="currentColor">
-                                    <path d="M12 3v10.55c-.59-.34-1.27-.55-2-.55-2.21 0-4 1.79-4 4s1.79 4 4 4 4-1.79 4-4V7h4V3h-6z"/>
-                                </svg>
-                            </div>
-                        </div>
-                    </div>
-
-                    <div class="player-info">
-                        <div class="player-title" id="playerTitle">未选择音乐</div>
-                        <div class="player-artist">Bilibili Audio</div>
-                    </div>
-
-                    <div class="player-progress">
-                        <span id="currentTime">0:00</span>
-                        <div class="progress-track">
-                            <div class="progress-played" id="progressPlayed"></div>
-                            <input type="range" id="progressBar" class="progress-slider" value="0" min="0" max="100">
-                            <div class="progress-handle"></div>
-                        </div>
-                        <span id="totalTime">0:00</span>
-                    </div>
-
-                    <div class="player-controls">
-                        <button class="player-btn" id="prevBtn">
-                            <svg viewBox="0 0 24 24" fill="currentColor"><path d="M6 6h2v12H6zm3.5 6l8.5 6V6z"/></svg>
-                        </button>
-                        <button class="player-btn play-btn" id="playBtn">
-                            <svg viewBox="0 0 24 24" fill="currentColor" id="playIcon"><path d="M8 5v14l11-7z"/></svg>
-                        </button>
-                        <button class="player-btn" id="nextBtn">
-                            <svg viewBox="0 0 24 24" fill="currentColor"><path d="M6 18l8.5-6L6 6v12zM16 6v12h2V6h-2z"/></svg>
-                        </button>
-                    </div>
-
-                    <div class="player-volume">
-                        <svg class="volume-icon" viewBox="0 0 24 24" fill="currentColor">
-                            <path d="M3 9v6h4l5 5V4L7 9H3zm13.5 3c0-1.77-1.02-3.29-2.5-4.03v8.05c1.48-.73 2.5-2.25 2.5-4.02z"/>
+        <section class="panel ingest">
+            <div class="panel-label">导入音频</div>
+            <form id="downloadForm" class="download-section">
+                <div class="input-wrapper">
+                    <input type="text" id="urlInput" name="url"
+                           placeholder="粘贴 Bilibili 视频链接" required autocomplete="off">
+                    <button type="submit" id="downloadBtn">
+                        <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                            <path d="M12 3v12"/>
+                            <path d="M7 11l5 5 5-5"/>
+                            <path d="M4 20h16"/>
                         </svg>
-                        <div class="volume-track">
-                            <div class="volume-level" id="volumeLevel"></div>
-                            <input type="range" id="volumeBar" class="volume-slider" value="80" min="0" max="100">
-                        </div>
-                    </div>
+                        <span class="btn-text">下载音频</span>
+                        <span class="btn-loading" style="display: none;">处理中…</span>
+                    </button>
+                </div>
+            </form>
 
-                    <!-- 歌词面板 -->
-                    <div class="lyrics-section" id="lyricsSection" style="display:none;">
-                        <div class="lyrics-header">
-                            <span>歌词</span>
-                            <button type="button" class="lyrics-collapse-btn" id="lyricsCollapseBtn" onclick="toggleLyrics()" title="收起/展开歌词">
-                                <svg viewBox="0 0 24 24" width="14" height="14" fill="currentColor">
-                                    <path d="M12 8l6 6H6z"/>
-                                </svg>
-                            </button>
-                        </div>
-                        <div class="lyrics-content" id="lyricsContent"></div>
+            <div class="progress-container" id="progressContainer" style="display: none;">
+                <div class="progress-header">
+                    <div class="progress-status">
+                        <span class="status-dot"></span>
+                        <span id="progressText">准备中…</span>
                     </div>
-
-                    <audio id="audioPlayer"></audio>
+                    <span id="progressPercent">0%</span>
+                </div>
+                <div class="progress-bar">
+                    <div class="progress-fill" id="progressFill"></div>
                 </div>
             </div>
 
-            <!-- 右侧：歌单 + 文件列表 -->
-            <div class="right-column">
-                <div class="playlist-section" id="playlistSection">
-                    <div class="section-header" onclick="togglePlaylistSection()">
-                        <h2>
-                            <svg class="section-icon" viewBox="0 0 24 24" fill="currentColor">
-                                <path d="M15 6H3v2h12V6zm0 4H3v2h12v-2zM3 16h8v-2H3v2zM17 6v8.18c-.31-.11-.65-.18-1-.18-1.66 0-3 1.34-3 3s1.34 3 3 3 3-1.34 3-3V8h3V6h-5z"/>
-                            </svg>
-                            我的歌单
-                        </h2>
-                        <span class="toggle-icon" id="playlistToggle">▼</span>
-                    </div>
-                    <div class="playlist-content" id="playlistContent">
-                        <div class="playlist-header">
-                            <input type="text" id="newPlaylistName" placeholder="新歌单名称">
-                            <button id="createPlaylistBtn">+</button>
-                        </div>
-                        <div class="playlist-list" id="playlistList">
-                            <div class="empty-state">暂无歌单，请创建</div>
-                        </div>
-                    </div>
-                </div>
+            <div class="result-container" id="resultContainer" style="display: none;">
+                <span class="success-icon">✓</span>
+                <span id="successText">下载完成</span>
+                <a id="downloadLink" href="#" download>保存</a>
+            </div>
 
-                <div class="files-section">
-                    <div class="section-header" onclick="toggleFilesSection()">
-                        <h2>
-                            <svg class="section-icon" viewBox="0 0 24 24" fill="currentColor">
-                                <path d="M14 2H6c-1.1 0-1.99.9-1.99 2L4 20c0 1.1.89 2 1.99 2H18c1.1 0 2-.9 2-2V8l-6-6zm2 16H8v-2h8v2zm0-4H8v-2h8v2zm-3-5V3.5L18.5 9H13z"/>
-                            </svg>
-                            已下载文件
-                        </h2>
-                        <span class="toggle-icon" id="filesToggle">▼</span>
-                    </div>
-                    <div class="files-content" id="filesContent">
-                        <div class="files-toolbar">
-                            <label class="select-all">
-                                <input type="checkbox" id="selectAll">
-                                <span>全选</span>
-                            </label>
-                            <button id="addToPlaylistBtn" class="add-playlist-btn" style="display: none;">
-                                添加到歌单
-                            </button>
-                        </div>
-                        <div class="files-list" id="filesList">
-                            <div class="empty-state">暂无已下载文件</div>
-                        </div>
-                    </div>
+            <div class="error-container" id="errorContainer" style="display: none;">
+                <span class="error-icon">!</span>
+                <span id="errorText">下载失败</span>
+            </div>
+        </section>
+
+        <section class="panel playlist-section" id="playlistSection">
+            <div class="panel-head" onclick="togglePlaylistSection()">
+                <h2>我的歌单</h2>
+                <span class="toggle-icon" id="playlistToggle">▾</span>
+            </div>
+            <div class="playlist-content" id="playlistContent">
+                <div class="playlist-header">
+                    <input type="text" id="newPlaylistName" placeholder="新歌单名称" autocomplete="off">
+                    <button id="createPlaylistBtn" type="button" title="新建歌单" aria-label="新建歌单">＋</button>
+                </div>
+                <div class="playlist-list" id="playlistList">
+                    <div class="empty-state">暂无歌单</div>
                 </div>
             </div>
-        </main>
+        </section>
 
-        <footer>
-            <p>使用 <a href="https://github.com/yt-dlp/yt-dlp" target="_blank">yt-dlp</a> 驱动</p>
-        </footer>
+        <div class="sidebar-foot">
+            <span>yt-dlp 驱动</span>
+            <a href="https://github.com/yt-dlp/yt-dlp" target="_blank" rel="noopener">GitHub</a>
+        </div>
+    </aside>
+
+    <!-- ========== 主内容 ========== -->
+    <main class="content">
+        <section class="search-section">
+            <div class="search-bar">
+                <svg class="search-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round">
+                    <circle cx="11" cy="11" r="7"/>
+                    <path d="M20 20l-3.5-3.5"/>
+                </svg>
+                <input type="text" id="searchInput" placeholder="搜索 Bilibili 视频或 UP 主…" autocomplete="off">
+                <div class="search-modes">
+                    <button type="button" id="searchBtn" class="search-mode-btn active" data-mode="video">搜视频</button>
+                    <button type="button" id="searchAuthorBtn" class="search-mode-btn" data-mode="author">搜作者</button>
+                </div>
+            </div>
+            <div class="search-results" id="searchResults"></div>
+            <button type="button" class="search-load-more" id="searchLoadMore" style="display:none">看更多结果</button>
+        </section>
+
+        <section class="files-section" id="filesSection">
+            <div class="files-head" onclick="toggleFilesSection()">
+                <div class="files-title">
+                    <h2>曲库</h2>
+                    <span class="files-sub" id="filesSubtitle">已下载音频</span>
+                </div>
+                <span class="toggle-icon" id="filesToggle">▾</span>
+            </div>
+            <div class="files-content" id="filesContent">
+                <div class="files-toolbar">
+                    <label class="select-all">
+                        <input type="checkbox" id="selectAll">
+                        <span>全选</span>
+                    </label>
+                    <button id="addToPlaylistBtn" class="add-playlist-btn" style="display: none;">添加到歌单</button>
+                </div>
+                <div class="files-list" id="filesList">
+                    <div class="empty-state">正在加载曲库…</div>
+                </div>
+            </div>
+        </section>
+    </main>
+</div>
+
+<!-- 歌词抽屉 -->
+<section class="lyrics-section" id="lyricsSection">
+    <div class="lyrics-header">
+        <span>歌词</span>
+        <button type="button" class="lyrics-collapse-btn" id="lyricsCollapseBtn" onclick="toggleLyrics()" title="收起/展开歌词" aria-label="收起或展开歌词">
+            <svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round">
+                <path d="M6 15l6-6 6 6"/>
+            </svg>
+        </button>
     </div>
+    <div class="lyrics-content" id="lyricsContent"></div>
+</section>
 
-    <!-- 添加到歌单模态框 -->
-    <div class="modal-overlay" id="playlistModal">
-        <div class="modal-content">
-            <div class="modal-header">
-                <h3>添加到歌单</h3>
-                <button class="modal-close" id="closeModalBtn">&times;</button>
+<!-- 底部播放条 -->
+<section class="player-section" id="playerSection">
+    <div class="player-dock">
+        <div class="player-now">
+            <div class="player-vinyl" id="playerVinyl">
+                <div class="vinyl-record" id="vinylRecord">
+                    <div class="vinyl-cover-default">
+                        <svg viewBox="0 0 24 24" fill="currentColor"><path d="M12 3v10.55c-.59-.34-1.27-.55-2-.55-2.21 0-4 1.79-4 4s1.79 4 4 4 4-1.79 4-4V7h4V3h-6z"/></svg>
+                    </div>
+                </div>
             </div>
-            <div class="modal-body" id="playlistModalList">
-                <!-- 歌单列表 -->
+            <div class="player-info">
+                <div class="player-title" id="playerTitle">未选择音乐</div>
+                <div class="player-artist">从曲库选一首开始播放</div>
+            </div>
+        </div>
+
+        <div class="player-middle">
+            <div class="player-controls">
+                <button class="player-btn mode-btn" id="playModeBtn" data-mode="order" title="播放模式：顺序播放" aria-label="切换播放模式">
+                    <svg class="mode-icon mi-order" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h13M4 12h9M4 18h9"/><path d="M19 14l3 4-3 4z" fill="currentColor" stroke="none"/></svg>
+                    <svg class="mode-icon mi-repeat" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 2l4 4-4 4"/><path d="M3 11V9a4 4 0 014-4h14"/><path d="M7 22l-4-4 4-4"/><path d="M21 13v2a4 4 0 01-4 4H3"/></svg>
+                    <svg class="mode-icon mi-single" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17 2l4 4-4 4"/><path d="M3 11V9a4 4 0 014-4h14"/><path d="M7 22l-4-4 4-4"/><path d="M21 13v2a4 4 0 01-4 4H3"/><path d="M12 10v6M12 10l-2 1.5"/></svg>
+                    <svg class="mode-icon mi-shuffle" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M16 3h5v5"/><path d="M4 20L21 3"/><path d="M21 16v5h-5"/><path d="M15 15l6 6"/><path d="M4 4l5 5"/></svg>
+                    <span class="mode-label" id="playModeLabel">顺序</span>
+                </button>
+                <button class="player-btn" id="prevBtn" title="上一首" aria-label="上一首">
+                    <svg viewBox="0 0 24 24" fill="currentColor"><path d="M6 6h2v12H6zm3.5 6l8.5 6V6z"/></svg>
+                </button>
+                <button class="player-btn play-btn" id="playBtn" title="播放 / 暂停" aria-label="播放或暂停">
+                    <svg class="icon-play" viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>
+                    <svg class="icon-pause" viewBox="0 0 24 24" fill="currentColor"><path d="M6.5 5H10v14H6.5zM14 5h3.5v14H14z"/></svg>
+                </button>
+                <button class="player-btn" id="nextBtn" title="下一首" aria-label="下一首">
+                    <svg viewBox="0 0 24 24" fill="currentColor"><path d="M6 18l8.5-6L6 6v12zM16 6v12h2V6h-2z"/></svg>
+                </button>
+                <select id="playbackRate" class="speed-select" title="播放速度" aria-label="播放速度">
+                    <option value="0.5">0.5x</option>
+                    <option value="0.75">0.75x</option>
+                    <option value="1" selected>1.0x</option>
+                    <option value="1.25">1.25x</option>
+                    <option value="1.5">1.5x</option>
+                    <option value="2">2.0x</option>
+                </select>
+            </div>
+            <div class="player-progress">
+                <span id="currentTime">0:00</span>
+                <div class="progress-track">
+                    <input type="range" id="progressBar" class="progress-slider" value="0" min="0" max="100" aria-label="播放进度">
+                </div>
+                <span id="totalTime">0:00</span>
+            </div>
+        </div>
+
+        <div class="player-volume">
+            <svg class="volume-icon" viewBox="0 0 24 24" fill="currentColor">
+                <path d="M3 9v6h4l5 5V4L7 9H3zm13.5 3c0-1.77-1.02-3.29-2.5-4.03v8.05c1.48-.73 2.5-2.25 2.5-4.02z"/>
+            </svg>
+            <div class="volume-track">
+                <input type="range" id="volumeBar" class="volume-slider" value="80" min="0" max="100" aria-label="音量">
             </div>
         </div>
     </div>
+    <audio id="audioPlayer"></audio>
+</section>
 
-    <script src="/static/app.js"></script>
+<!-- 添加到歌单模态框 -->
+<div class="modal-overlay" id="playlistModal">
+    <div class="modal-content" role="dialog" aria-modal="true" aria-label="添加到歌单">
+        <div class="modal-header">
+            <h3>添加到歌单</h3>
+            <button class="modal-close" id="closeModalBtn" aria-label="关闭">&times;</button>
+        </div>
+        <div class="modal-body" id="playlistModalList"></div>
+    </div>
+</div>
+
+<div class="modal-overlay" id="shareModal">
+    <div class="modal-content share-modal" role="dialog" aria-modal="true" aria-label="分享歌曲">
+        <div class="modal-header">
+            <h3>分享歌曲</h3>
+            <button class="modal-close" id="closeShareModalBtn" aria-label="关闭">&times;</button>
+        </div>
+        <div class="modal-body share-body">
+            <div class="share-track-name" id="shareTrackName"></div>
+            <div class="share-link-row">
+                <input type="text" id="shareLinkInput" readonly aria-label="分享链接">
+                <button type="button" id="copyShareLinkBtn">复制</button>
+            </div>
+            <div class="share-tip">打开链接即可在页面直接播放这首歌</div>
+            <a id="openShareLink" class="share-open-btn" target="_blank" rel="noopener">打开分享页 ↗</a>
+        </div>
+    </div>
+</div>
+
+<script src="/static/app.js"></script>
 </body>
 </html>

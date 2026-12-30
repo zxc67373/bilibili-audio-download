@@ -33,3 +33,5 @@ app/playlists.json
 *.torrent
 # 误下载的影片种子残留
 The.Shawshank*
+
+app/shares.json

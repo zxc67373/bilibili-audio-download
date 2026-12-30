@@ -4,6 +4,9 @@ Bilibili 视频音频下载器 - FastAPI 后端
 
 import os
 import re
+import html
+import secrets
+import threading
 import hashlib
 import json
 import asyncio
@@ -1165,6 +1168,22 @@ async def delete_file(filename: str, request: Request = None):
 
     file_path.unlink()
     logger.info(f"[{filename}] 文件已删除")
+
+    # 清理所有歌单中对已删除文件的引用，避免歌单计数（4 首）与可显示歌曲（3 首）不一致
+    try:
+        _playlists = load_playlists()
+        _changed = False
+        for _p in _playlists:
+            _songs = _p.get("songs") or []
+            if filename in _songs:
+                _p["songs"] = [x for x in _songs if x != filename]
+                _changed = True
+        if _changed:
+            save_playlists(_playlists)
+            logger.info(f"[{filename}] 已从相关歌单中移除")
+    except Exception as e:
+        logger.warning(f"[{filename}] 清理歌单引用失败: {e}")
+
     return {"message": "文件已删除"}
 
 
@@ -1185,11 +1204,30 @@ def save_playlists(playlists: list):
     """保存歌单数据到文件"""
     PLAYLISTS_FILE.write_text(json.dumps(playlists, ensure_ascii=False, indent=2), encoding='utf-8')
 
+def prune_missing_songs(playlists: list) -> list:
+    """移除歌单里已不存在的 mp3 引用，返回清理后的列表"""
+    try:
+        existing = {f.name for f in DOWNLOADS_DIR.iterdir()
+                    if f.is_file() and f.suffix.lower() == ".mp3"}
+    except OSError:
+        return playlists
+    changed = False
+    for p in playlists:
+        songs = p.get("songs")
+        if isinstance(songs, list):
+            valid = [x for x in songs if x in existing]
+            if len(valid) != len(songs):
+                p["songs"] = valid
+                changed = True
+    if changed:
+        save_playlists(playlists)
+    return playlists
+
 @app.get("/playlists")
 async def get_playlists():
     """获取所有歌单"""
     logger.info("[/playlists] 获取歌单列表")
-    playlists = load_playlists()
+    playlists = prune_missing_songs(load_playlists())
     return {"playlists": playlists}
 
 @app.post("/playlists")
@@ -1272,6 +1310,257 @@ async def remove_song_from_playlist(playlist_id: str, song: str = Form(...)):
             return {"playlist": p}
 
     raise HTTPException(status_code=404, detail="歌单不存在")
+
+
+# ========== 歌曲分享（公开链接，单曲） ==========
+
+SHARES_FILE = BASE_DIR / "shares.json"
+_SHARES_LOCK = threading.Lock()
+
+
+def _load_shares() -> dict:
+    try:
+        data = json.loads(SHARES_FILE.read_text(encoding='utf-8'))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def _save_shares(shares: dict) -> None:
+    tmp = SHARES_FILE.with_suffix('.json.tmp')
+    tmp.write_text(json.dumps(shares, ensure_ascii=False, indent=2), encoding='utf-8')
+    tmp.replace(SHARES_FILE)
+
+
+def _safe_share_filename(filename: str) -> str:
+    name = re.sub(r'\.\.[/\\]', '', filename or '')
+    return name.replace('/', '').replace('\\', '')
+
+
+def _share_entry(token: str):
+    """根据 token 找到分享的音轨，返回 (token, filename, file_path) 或 None"""
+    if not token or not re.fullmatch(r'[A-Za-z0-9_-]{4,64}', token):
+        return None
+    with _SHARES_LOCK:
+        entry = _load_shares().get(token)
+    if not isinstance(entry, dict):
+        return None
+    filename = _safe_share_filename(str(entry.get('filename') or ''))
+    if not filename or not filename.lower().endswith('.mp3'):
+        return None
+    path = DOWNLOADS_DIR / filename
+    if not path.exists() or not path.is_file():
+        return None
+    return token, filename, path
+
+
+@app.post("/api/share")
+async def create_share(filename: str = Form(...), request: Request = None):
+    """为指定歌曲生成（或复用）分享 token"""
+    clean = _safe_share_filename(filename)
+    file_path = DOWNLOADS_DIR / clean
+    if not clean or file_path.suffix.lower() != ".mp3" or not file_path.exists():
+        raise HTTPException(status_code=404, detail="音频文件不存在")
+
+    with _SHARES_LOCK:
+        shares = _load_shares()
+        token = next((t for t, v in shares.items()
+                      if isinstance(v, dict) and v.get('filename') == clean), None)
+        if not token:
+            token = secrets.token_urlsafe(9)
+            while token in shares:
+                token = secrets.token_urlsafe(9)
+            shares[token] = {"filename": clean, "createdAt": datetime.now().isoformat()}
+            _save_shares(shares)
+
+    logger.info(f"[share] 生成分享链接: {clean} -> {token}")
+    return {"token": token, "filename": clean}
+
+
+def _share_invalid_page(message: str = "分享链接已失效") -> str:
+    return f"""<!DOCTYPE html><html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<meta name="theme-color" content="#080c14"><title>{html.escape(message)} · 千千静听</title>
+<style>
+body{{margin:0;min-height:100vh;display:grid;place-items:center;background:#080c14;color:#e9effa;
+font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif}}
+.box{{max-width:360px;padding:32px 24px;text-align:center}}
+h1{{font-family:"Songti SC","STSong","Noto Serif SC",Georgia,serif;font-size:22px;margin:0 0 10px}}
+p{{color:#7f8ca6;font-size:13.5px;line-height:1.7;margin:0}}
+</style></head><body><div class="box"><h1>{html.escape(message)}</h1>
+<p>该分享链接不存在，或歌曲已被删除。</p></div></body></html>"""
+
+
+def _share_page_html(token: str, filename: str) -> str:
+    stem = Path(filename).stem
+    title = html.escape(stem)
+    qtoken = quote(token, safe='')
+    page = """<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<meta name="theme-color" content="#080c14">
+<title>__TITLE__ · 千千静听</title>
+<style>
+:root{--bg:#080c14;--surface:#0f1522;--surface2:#151e2e;--line:#222e44;--line2:#354462;--text:#e9effa;--text2:#b6c2d9;--muted:#7f8ca6;--gold:#f2c46d;--gold2:#ffd98f;color-scheme:dark}
+*{box-sizing:border-box;margin:0;padding:0}
+body{min-height:100vh;background:var(--bg);background-image:radial-gradient(600px 380px at 50% -10%,rgba(242,196,109,.10),transparent 65%),radial-gradient(500px 380px at 100% 100%,rgba(96,130,255,.08),transparent 60%);color:var(--text);font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;display:flex;align-items:center;justify-content:center;padding:24px 16px;min-height:100dvh}
+.card{width:min(420px,100%);background:rgba(15,21,34,.86);border:1px solid var(--line);border-radius:24px;padding:24px 24px 26px;text-align:center;box-shadow:0 24px 70px rgba(0,0,0,.45);backdrop-filter:blur(12px)}
+.brand{display:inline-flex;align-items:center;gap:7px;color:var(--muted);font-size:12px;letter-spacing:.08em;margin-bottom:18px}
+.brand i{width:8px;height:8px;border-radius:50%;background:var(--gold);box-shadow:0 0 10px rgba(242,196,109,.6);display:inline-block}
+.cover{width:220px;height:220px;margin:0 auto 18px;border-radius:18px;overflow:hidden;background:var(--surface2);border:1px solid var(--line2);box-shadow:0 14px 40px rgba(0,0,0,.45);display:grid;place-items:center;position:relative}
+.cover img{width:100%;height:100%;object-fit:cover;display:block}
+.cover .fallback{font-size:52px;color:var(--muted);display:none}
+.cover.no-cover img{display:none}
+.cover.no-cover .fallback{display:block}
+h1{font-family:"Songti SC","STSong","Noto Serif SC","Source Han Serif SC",Georgia,serif;font-size:21px;line-height:1.4;font-weight:700;margin-bottom:6px;word-break:break-word}
+.sub{color:var(--muted);font-size:12.5px;margin-bottom:20px}
+audio{display:none}
+.progress-row{display:flex;align-items:center;gap:10px;margin-bottom:16px}
+.progress-row span{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11px;color:var(--muted);width:36px;text-align:center;flex:0 0 auto}
+#seek{-webkit-appearance:none;appearance:none;flex:1;height:4px;border-radius:99px;background:linear-gradient(to right,var(--gold) 0%,var(--gold) var(--val,0%),var(--line2) var(--val,0%),var(--line2) 100%);outline:none;cursor:pointer}
+#seek::-webkit-slider-thumb{-webkit-appearance:none;width:12px;height:12px;border-radius:50%;background:var(--text);border:2px solid var(--gold);cursor:pointer}
+#seek::-moz-range-thumb{width:10px;height:10px;border-radius:50%;background:var(--text);border:2px solid var(--gold)}
+.controls{display:flex;align-items:center;justify-content:center;gap:18px}
+.play{width:58px;height:58px;border-radius:50%;border:none;background:var(--gold);color:#12100b;display:grid;place-items:center;cursor:pointer;box-shadow:0 8px 24px rgba(242,196,109,.22);transition:background .15s,transform .1s}
+.play:hover{background:var(--gold2)}
+.play:active{transform:scale(.96)}
+.play svg{width:24px;height:24px}
+.play .icon-pause{display:none}
+.play.playing .icon-play{display:none}
+.play.playing .icon-pause{display:block}
+.download{color:var(--text2);font-size:12.5px;text-decoration:none;border-bottom:1px dashed var(--line2);padding-bottom:1px}
+.download:hover{color:var(--gold2);border-color:var(--gold)}
+.hint{margin-top:16px;color:var(--muted);font-size:11.5px}
+</style>
+</head>
+<body>
+<main class="card">
+  <div class="brand"><i></i>千千静听 · 分享</div>
+  <div class="cover" id="coverWrap">
+    <img src="cover/__TOKEN__" alt="封面" onerror="document.getElementById('coverWrap').classList.add('no-cover');this.remove()">
+    <span class="fallback">♪</span>
+  </div>
+  <h1>__TITLE__</h1>
+  <p class="sub">来自 Bilibili 音频收藏</p>
+  <audio id="audio" src="audio/__TOKEN__" preload="metadata"></audio>
+  <div class="progress-row">
+    <span id="cur">0:00</span>
+    <input id="seek" type="range" min="0" max="100" value="0" step="0.1" aria-label="播放进度">
+    <span id="dur">0:00</span>
+  </div>
+  <div class="controls">
+    <button class="play" id="playBtn" type="button" aria-label="播放">
+      <svg class="icon-play" viewBox="0 0 24 24" fill="currentColor"><path d="M8 5v14l11-7z"/></svg>
+      <svg class="icon-pause" viewBox="0 0 24 24" fill="currentColor"><path d="M6.5 5H10v14H6.5zM14 5h3.5v14H14z"/></svg>
+    </button>
+    <a class="download" id="downloadLink" href="audio/__TOKEN__" download>下载音频</a>
+  </div>
+  <p class="hint" id="hint">点击播放按钮直接收听</p>
+</main>
+<script>
+(function(){
+  var audio=document.getElementById('audio'),playBtn=document.getElementById('playBtn'),
+      seek=document.getElementById('seek'),cur=document.getElementById('cur'),dur=document.getElementById('dur'),
+      hint=document.getElementById('hint');
+  var seeking=false;
+  function fmt(s){ if(!isFinite(s)||s<0) s=0; var m=Math.floor(s/60),x=Math.floor(s%60); return m+':'+(x<10?'0':'')+x; }
+  function sync(){ playBtn.classList.toggle('playing', !audio.paused); }
+  function fill(){ var max=parseFloat(seek.max)||0,val=parseFloat(seek.value)||0; seek.style.setProperty('--val',(max>0?Math.min(100,val/max*100):0).toFixed(2)+'%'); }
+  playBtn.addEventListener('click',function(){
+    if(audio.paused){ audio.play().catch(function(e){ hint.textContent='播放失败：'+(e.message||'请重试'); }); }
+    else audio.pause();
+  });
+  audio.addEventListener('play',sync); audio.addEventListener('pause',sync); audio.addEventListener('ended',sync);
+  audio.addEventListener('loadedmetadata',function(){ seek.max=audio.duration||100; dur.textContent=fmt(audio.duration); fill(); });
+  audio.addEventListener('timeupdate',function(){ if(!seeking){ seek.value=audio.currentTime; cur.textContent=fmt(audio.currentTime); fill(); } });
+  seek.addEventListener('input',function(){ seeking=true; cur.textContent=fmt(seek.value); fill(); });
+  seek.addEventListener('change',function(){ audio.currentTime=parseFloat(seek.value)||0; seeking=false; });
+  audio.addEventListener('error',function(){ hint.textContent='音频加载失败，链接可能已失效'; });
+  // 音频元数据就绪后自动尝试播放（浏览器阻止自动播放时等待用户点击）
+  audio.addEventListener('canplay',function(){ audio.play().catch(function(){}); },{once:true});
+})();
+</script>
+</body>
+</html>"""
+    return (page.replace('__TITLE__', title).replace('__TOKEN__', qtoken))
+
+
+@app.get("/share/{token}")
+async def share_page(token: str):
+    entry = _share_entry(token)
+    if not entry:
+        return HTMLResponse(_share_invalid_page(), status_code=404,
+                            headers={"Cache-Control": "no-store"})
+    _, filename, _path = entry
+    return HTMLResponse(_share_page_html(token, filename),
+                        headers={"Cache-Control": "no-store",
+                                 "X-Robots-Tag": "noindex, nofollow"})
+
+
+@app.get("/share/cover/{token}")
+async def share_cover(token: str):
+    entry = _share_entry(token)
+    if not entry:
+        raise HTTPException(status_code=404, detail="分享不存在")
+    _, filename, _path = entry
+    cover_path = COVERS_DIR / (Path(filename).stem + "_cover.jpg")
+    if not cover_path.exists():
+        cover_path = COVERS_DIR / "default_cover.jpg"
+    if not cover_path.exists():
+        raise HTTPException(status_code=404, detail="封面不存在")
+    return Response(content=cover_path.read_bytes(), media_type="image/jpeg",
+                    headers={"Cache-Control": "public, max-age=3600"})
+
+
+@app.get("/share/audio/{token}")
+async def share_audio(token: str, request: Request):
+    entry = _share_entry(token)
+    if not entry:
+        raise HTTPException(status_code=404, detail="分享不存在")
+    _, filename, file_path = entry
+    file_size = file_path.stat().st_size
+    range_header = request.headers.get("Range")
+    base_headers = {
+        "Content-Disposition": f"inline; filename*=UTF-8''{quote(filename)}",
+        "Accept-Ranges": "bytes",
+        "Cache-Control": "public, max-age=3600",
+    }
+    if range_header:
+        start, end = _parse_range(range_header, file_size)
+        if start is not None and start >= file_size:
+            return Response(status_code=416,
+                            headers={**base_headers, "Content-Range": f"bytes */{file_size}"})
+        if start is not None:
+            length = end - start + 1
+
+            def iter_range():
+                with open(file_path, "rb") as f:
+                    f.seek(start)
+                    remaining = length
+                    while remaining > 0:
+                        chunk = f.read(min(8192, remaining))
+                        if not chunk:
+                            break
+                        remaining -= len(chunk)
+                        yield chunk
+
+            return StreamingResponse(iter_range(), status_code=206, media_type="audio/mpeg",
+                                     headers={**base_headers,
+                                              "Content-Range": f"bytes {start}-{end}/{file_size}",
+                                              "Content-Length": str(length)})
+
+    def iter_all():
+        with open(file_path, "rb") as f:
+            while True:
+                chunk = f.read(65536)
+                if not chunk:
+                    break
+                yield chunk
+
+    return StreamingResponse(iter_all(), media_type="audio/mpeg",
+                             headers={**base_headers, "Content-Length": str(file_size)})
 
 
 if __name__ == "__main__":
