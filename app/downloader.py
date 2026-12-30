@@ -613,7 +613,7 @@ class Downloader:
 
     def _lyrics_from_asr(self, audio_path: Path, title: str) -> Optional[str]:
         """
-        使用 opencode 的音频理解模型（mimo-v2.6-pro / gemini-4-argon）转写音频获取歌词
+        使用 opencode 的 mimo-v2.6-pro 音频模型转写音频获取歌词
 
         当网易云/QQ 音乐都找不到歌词时兜底。ASR 返回纯文本，这里转成
         带估算时间戳的 LRC 格式，让前端播放器能正常高亮显示。
@@ -621,7 +621,7 @@ class Downloader:
         所有失败（key 过期、网络错误、文件过大等）都静默返回 None。
         """
         try:
-            # 复用 opencode 的模型配置（/root/novel-generator/llm.json）：音频模型支持 mimo-v2.6-pro / gemini-4-argon
+            # 复用 opencode 的模型配置（/root/novel-generator/llm.json），固定使用 mimo-v2.6-pro
             if not self._asr_openai_config():
                 return None
 
@@ -755,7 +755,7 @@ class Downloader:
     def _asr_openai_config(self):
         """读取 opencode 共用的模型配置（/root/novel-generator/llm.json）。
 
-        返回 (api_url, api_key, [models])；支持用环境变量 ASR_MODEL 覆盖优先模型。
+        返回 (api_url, api_key)。
         """
         cfg_path = os.environ.get('OPENCODE_LLM_CONFIG', '/root/novel-generator/llm.json')
         try:
@@ -767,72 +767,57 @@ class Downloader:
         api_key = str(cfg.get('api_key') or '').strip()
         if not api_url or not api_key:
             return None
-        models = []
-        override = (os.environ.get('ASR_MODEL') or os.environ.get('OPENCODE_ASR_MODEL') or '').strip()
-        if override:
-            models.append(override)
-        for m in ('mimo-v2.6-pro', 'gemini-4-argon'):
-            if m not in models:
-                models.append(m)
-        return api_url, api_key, models
-
-    @staticmethod
-    def _asr_audio_part(model: str, audio_b64: str) -> dict:
-        """按模型要求构造 input_audio 内容片段。"""
-        if model.startswith('gemini'):
-            return {"type": "input_audio", "input_audio": {"data": audio_b64, "format": "mp3"}}
-        return {"type": "input_audio", "input_audio": {"data": f"data:audio/mp3;base64,{audio_b64}"}}
+        return api_url, api_key
 
     def _call_asr(self, audio_bytes: bytes) -> Optional[str]:
-        """用 opencode 的音频理解模型转写一段音频，返回纯文本或 None。
-
-        默认优先 mimo-v2.6-pro（快），失败/空结果时回退 gemini-4-argon。
-        """
+        """用 opencode 的 mimo-v2.6-pro 模型转写一段音频，返回纯文本或 None。"""
         import requests
 
         cfg = self._asr_openai_config()
         if not cfg:
             logger.warning("ASR 模型配置缺失（/root/novel-generator/llm.json）")
             return None
-        api_url, api_key, models = cfg
+        api_url, api_key = cfg
+        model = "mimo-v2.6-pro"
         audio_b64 = base64.b64encode(audio_bytes).decode('utf-8')
         prompt = (
             "这是一段音频/歌曲片段。请把其中能听到的人声内容完整转写成中文文本，"
             "保持原有顺序；听不清的地方按发音记录。只输出转写结果，不要解释、不要加标题。"
         )
+        body = {
+            "model": model,
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": prompt},
+                    {"type": "input_audio",
+                     "input_audio": {"data": f"data:audio/mp3;base64,{audio_b64}"}},
+                ],
+            }],
+        }
         headers = {
             "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json",
             "x-opencode-session": "music-asr",
         }
-        for model in models:
-            body = {
-                "model": model,
-                "messages": [{
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": prompt},
-                        self._asr_audio_part(model, audio_b64),
-                    ],
-                }],
-            }
-            try:
-                r = requests.post(api_url + "/chat/completions", headers=headers,
-                                  json=body, timeout=300)
-                if r.status_code in (401, 403):
-                    logger.warning(f"ASR({model}) 请求被拒绝: HTTP {r.status_code} {r.text[:120]}")
-                    continue
-                r.raise_for_status()
-                data = r.json()
-                text = (data.get("choices", [{}])[0]
-                        .get("message", {}).get("content", "") or "").strip()
-                if text:
-                    logger.info(f"ASR({model}) 转写 {len(text)} 字符")
-                    return text
-                logger.info(f"ASR({model}) 返回空文本，尝试下一个模型")
-            except Exception as e:
-                logger.warning(f"ASR({model}) 调用失败: {e}")
-        return None
+        try:
+            r = requests.post(api_url + "/chat/completions", headers=headers,
+                              json=body, timeout=300)
+            if r.status_code in (401, 403):
+                logger.warning(f"ASR({model}) 请求被拒绝: HTTP {r.status_code} {r.text[:120]}")
+                return None
+            r.raise_for_status()
+            data = r.json()
+            text = (data.get("choices", [{}])[0]
+                    .get("message", {}).get("content", "") or "").strip()
+            if text:
+                logger.info(f"ASR({model}) 转写 {len(text)} 字符")
+                return text
+            logger.info(f"ASR({model}) 返回空文本")
+            return None
+        except Exception as e:
+            logger.warning(f"ASR({model}) 调用失败: {e}")
+            return None
 
     def _sanitize_filename(self, filename: str) -> str:
         """清理文件名中的非法字符"""
