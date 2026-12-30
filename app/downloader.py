@@ -593,82 +593,337 @@ class Downloader:
 
     def fetch_lyrics(self, title: str, uploader: str,
                      audio_path: Optional[Path] = None) -> Optional[str]:
-        """
-        使用 ASR 转写音频获取歌词
+        """获取歌词 / 字幕：在线歌词库 → 文本模型 → ASR 兜底
 
-        ASR 返回纯文本（无时间戳），这里按音频时长均匀分配时间戳
-        转成 LRC 格式。失败（key 过期、网络错误等）返回 None，不阻塞下载。
-
-        Args:
-            title: 视频标题（已清理后的文件名）
-            uploader: 视频 UP 主
-            audio_path: 音频文件路径
-
-        Returns:
-            LRC 歌词文本，失败返回 None
+        1. deepseek-v4.1-flash 分析文件名：判断是歌曲 / 电影 / 课程，提取歌名、歌手，
+           并识别是否为翻唱、方言、改词等非原版（variant）。
+        2. 歌曲（原版）：先查在线歌词库（酷狗/网易云）并校验标题、歌手与歌词时长覆盖；
+           找不到再让 deepseek-v4.1-flash 依据知识给出歌词（不确定则 NO_LYRICS）。
+        3. 翻唱/方言版、电影、课程等：直接走 mimo-v2.6-pro 的音频转写
+           （歌曲用歌词提示词，电影/课程用对白/字幕提示词）。
         """
         if not audio_path or not Path(audio_path).exists():
             return None
-        return self._lyrics_from_asr(Path(audio_path), title)
-
-    def _lyrics_from_asr(self, audio_path: Path, title: str) -> Optional[str]:
-        """
-        使用 opencode 的 mimo-v2.6-pro 音频模型转写音频获取歌词
-
-        当网易云/QQ 音乐都找不到歌词时兜底。ASR 返回纯文本，这里转成
-        带估算时间戳的 LRC 格式，让前端播放器能正常高亮显示。
-
-        所有失败（key 过期、网络错误、文件过大等）都静默返回 None。
-        """
+        path = Path(audio_path)
         try:
-            # 复用 opencode 的模型配置（/root/novel-generator/llm.json），固定使用 mimo-v2.6-pro
-            if not self._asr_openai_config():
+            meta = self._analyze_media_filename(path.stem)
+        except Exception as e:
+            logger.warning(f"媒体信息识别失败: {e}")
+            meta = {"kind": "song", "title": path.stem, "artist": "", "variant": False}
+        kind = meta.get("kind") or "song"
+        clean_title = meta.get("title") or path.stem
+        artist = meta.get("artist") or ""
+
+        if kind == "song" and not meta.get("variant"):
+            duration = self._get_duration(path)
+            text = self._fetch_online_lyrics(clean_title, artist, duration)
+            if text:
+                logger.info(f"歌词命中在线歌词库（{clean_title} - {artist or '未知歌手'}）")
+                return text
+            text = self._ask_llm_lyrics(meta)
+            if text:
+                logger.info(f"歌词由模型知识返回（{clean_title} - {artist or '未知歌手'}）")
+                return text
+        elif kind == "song":
+            logger.info(f"识别为非原版歌曲（{path.stem}），跳过在线歌词/模型，直接 ASR")
+
+        return self._lyrics_from_asr(path, clean_title, kind=kind)
+
+    def _get_duration(self, audio_path: Path) -> float:
+        try:
+            import subprocess
+            r = subprocess.run(
+                ['ffprobe', '-v', 'error', '-show_entries', 'format=duration',
+                 '-of', 'default=noprint_wrappers=1:nokey=1', str(audio_path)],
+                capture_output=True, text=True, timeout=10
+            )
+            return float(r.stdout.strip() or 0)
+        except Exception:
+            return 0.0
+
+    @staticmethod
+    def _norm_text(s: str) -> str:
+        return re.sub(r'[^\w一-鿿]+', '', (s or '').lower())
+
+    @staticmethod
+    def _parse_lrc_lyrics(raw: str):
+        """把 LRC 行转成纯文本歌词，返回 (文本, 最后时间戳秒)"""
+        lines = []
+        last_ts = 0.0
+        for line in (raw or '').lstrip('\ufeff').splitlines():
+            line = line.lstrip('\ufeff').strip()
+            if not line:
+                continue
+            if re.match(r'^\[(?:ti|ar|al|by|offset|hash|qq|total|id|sign|length|re|ve|au|kana):', line, re.I):
+                continue
+            if re.match(r'^\[[a-zA-Z]+:.*\]$', line):
+                continue
+            for m in re.finditer(r'\[(\d{1,3}):(\d{2})(?:[.:](\d{1,3}))?\]', line):
+                ts = int(m.group(1)) * 60 + int(m.group(2))
+                if m.group(3):
+                    ms = m.group(3)
+                    ts += float('0.' + (ms if len(ms) == 3 else ms.ljust(3, '0')[:3]))
+                last_ts = max(last_ts, ts)
+            text = re.sub(r'\[[0-9]{1,3}:[0-9]{2}(?:[.:][0-9]{1,3})?\]', '', line).strip()
+            if re.match(r'^\[[a-zA-Z]+:', text):
+                continue
+            text = re.sub(r'\s+', ' ', text).strip()
+            if not text:
+                continue
+            if re.match(r'^(?:作词|作曲|编曲|制作人|监制|出品|发行|录音|混音|母带|和声|吉他|贝斯|鼓|键盘|弦乐|企划|OP|SP|词|曲)\s*[:：]', text, re.I):
+                continue
+            lines.append(text)
+        if not lines:
+            return None, 0.0
+        text = '\n'.join(lines).strip()
+        if len(text) < 8:
+            return None, last_ts
+        if re.search(r'纯音乐.{0,4}(请欣赏|没有填词)', text):
+            return None, last_ts
+        if re.search(r'(?:BPM|Beat说明|如需分轨|调式|调号)[:：]', text):
+            return None, last_ts
+        return text, last_ts
+
+    @staticmethod
+    def _lyrics_coverage_ok(last_ts: float, duration: float) -> bool:
+        """长音频要求歌词时间轴覆盖至少约 55%，且必须带时间轴；否则可能是片段或无关文本"""
+        if duration and duration >= 60:
+            if last_ts <= 0:
+                return False
+            if last_ts < duration * 0.55:
+                return False
+        return True
+
+    def _fetch_kugou_lyrics(self, title: str, artist: str, duration: float = 0.0) -> Optional[str]:
+        import requests
+        import base64
+        try:
+            import urllib3
+            urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+        except Exception:
+            pass
+        headers = {
+            'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 14_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148',
+            'Referer': 'https://m.kugou.com/',
+        }
+        nt, na = self._norm_text(title), self._norm_text(artist)
+        if not nt:
+            return None
+        try:
+            r = requests.get('https://mobilecdn.kugou.com/api/v3/search/song',
+                             params={'format': 'json', 'keyword': f'{title} {artist}'.strip(),
+                                     'page': 1, 'pagesize': 5},
+                             headers=headers, timeout=15, verify=False)
+            infos = (r.json().get('data') or {}).get('info') or []
+        except Exception as e:
+            logger.info(f"酷狗搜索失败: {e}")
+            return None
+        matched = []
+        for x in infos:
+            fn = self._norm_text(x.get('filename') or '')
+            if nt not in fn:
+                continue
+            if na and na not in fn:
+                continue
+            matched.append(x)
+        if not matched:
+            return None
+        if duration:
+            matched.sort(key=lambda x: abs(float(x.get('duration') or 0) - duration))
+        attempts = 0
+        for item in matched[:3]:
+            dur_i = int(float(item.get('duration') or 0))
+            keywords = []
+            for kw in (f'{title} {artist} {dur_i}'.strip(), f'{title} {artist}'.strip(), title):
+                if kw and kw not in keywords:
+                    keywords.append(kw)
+            for kw in keywords:
+                try:
+                    rr = requests.get('https://krcs.kugou.com/search',
+                                      params={'ver': 1, 'man': 'yes', 'client': 'mobi', 'keyword': kw},
+                                      headers=headers, timeout=15, verify=False)
+                    cands = rr.json().get('candidates') or []
+                except Exception:
+                    cands = []
+                for c in cands[:6]:
+                    attempts += 1
+                    if attempts > 12:
+                        return None
+                    csong = self._norm_text(c.get('song') or '')
+                    csinger = self._norm_text(c.get('singer') or '')
+                    if nt and nt not in csong and csong not in nt:
+                        continue
+                    if na and na not in csinger and na not in csong and na not in self._norm_text((c.get('song') or '') + (c.get('singer') or '')):
+                        continue
+                    try:
+                        dd = requests.get('https://lyrics.kugou.com/download',
+                                          params={'ver': 1, 'client': 'pc', 'id': c.get('id'),
+                                                  'accesskey': c.get('accesskey'), 'fmt': 'lrc', 'charset': 'utf8'},
+                                          headers=headers, timeout=15, verify=False)
+                        content = (dd.json() or {}).get('content')
+                        if not content:
+                            continue
+                        raw = base64.b64decode(content).decode('utf-8', 'ignore')
+                    except Exception:
+                        continue
+                    text, last_ts = self._parse_lrc_lyrics(raw)
+                    if text and self._lyrics_coverage_ok(last_ts, duration):
+                        return text
+        return None
+
+    def _fetch_netease_lyrics(self, title: str, artist: str, duration: float = 0.0) -> Optional[str]:
+        import requests
+        headers = {
+            'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/120 Safari/537.36',
+            'Referer': 'https://music.163.com/',
+        }
+        nt, na = self._norm_text(title), self._norm_text(artist)
+        if not nt:
+            return None
+        try:
+            r = requests.get('https://music.163.com/api/search/get/web',
+                             params={'s': f'{title} {artist}'.strip(), 'type': 1, 'limit': 10, 'offset': 0},
+                             headers=headers, timeout=15)
+            songs = (r.json().get('result') or {}).get('songs') or []
+        except Exception as e:
+            logger.info(f"网易云歌词搜索失败: {e}")
+            return None
+        for song in songs[:8]:
+            sn = self._norm_text(song.get('name') or '')
+            if nt not in sn and sn not in nt:
+                continue
+            singers = self._norm_text(' '.join(a.get('name') or '' for a in (song.get('artists') or [])))
+            if na:
+                if na not in singers and na not in sn:
+                    continue
+            elif sn != nt:
+                continue
+            try:
+                lr = requests.get('https://music.163.com/api/song/lyric',
+                                  params={'id': song.get('id'), 'lv': -1, 'kv': -1, 'tv': -1},
+                                  headers=headers, timeout=15)
+                raw = ((lr.json().get('lrc') or {}).get('lyric') or '')
+            except Exception:
+                continue
+            text, last_ts = self._parse_lrc_lyrics(raw)
+            if text and self._lyrics_coverage_ok(last_ts, duration):
+                return text
+        return None
+
+    def _fetch_online_lyrics(self, title: str, artist: str, duration: float = 0.0) -> Optional[str]:
+        text = self._fetch_kugou_lyrics(title, artist, duration)
+        if text:
+            return text
+        return self._fetch_netease_lyrics(title, artist, duration)
+
+    def _opencode_chat(self, model: str, prompt: str, timeout: int = 60,
+                       session: str = "music-lyrics") -> Optional[str]:
+        import requests
+        cfg = self._opencode_llm_config()
+        if not cfg:
+            return None
+        api_url, api_key = cfg
+        try:
+            r = requests.post(api_url + '/chat/completions',
+                              headers={'Authorization': f'Bearer {api_key}',
+                                       'Content-Type': 'application/json',
+                                       'x-opencode-session': session},
+                              json={'model': model, 'messages': [{'role': 'user', 'content': prompt}]},
+                              timeout=timeout)
+            if r.status_code >= 400:
+                logger.warning(f"模型 {model} 请求失败: HTTP {r.status_code} {r.text[:120]}")
+                return None
+            data = r.json()
+            return ((data.get('choices') or [{}])[0].get('message') or {}).get('content') or ''
+        except Exception as e:
+            logger.warning(f"模型 {model} 调用失败: {e}")
+            return None
+
+    def _analyze_media_filename(self, stem: str) -> dict:
+        cache = getattr(self, '_media_meta_cache', None)
+        if cache is None:
+            cache = {}
+            self._media_meta_cache = cache
+        if stem in cache:
+            return cache[stem]
+        prompt = (
+            "你是音乐/视频资料整理助手。根据音频文件名判断内容类型并提取信息，只输出 JSON，不要解释：\n"
+            '{"kind":"song|movie|course|other","title":"作品名","artist":"歌手/作者（没有就空字符串）","variant":false}\n'
+            "variant=true 表示翻唱/方言版/恶搞/改词/混音/DJ版/伴奏/片段等非原版。\n"
+            f"文件名：{stem}"
+        )
+        meta = None
+        reply = self._opencode_chat("deepseek-v4.1-flash", prompt, timeout=30, session="music-lyrics-meta")
+        if reply:
+            m = re.search(r'\{.*\}', reply, re.S)
+            if m:
+                try:
+                    d = json.loads(m.group(0))
+                    kind = str(d.get('kind') or 'song').lower()
+                    if kind not in ('song', 'movie', 'course', 'other'):
+                        kind = 'other'
+                    meta = {
+                        'kind': kind,
+                        'title': str(d.get('title') or stem).strip(),
+                        'artist': str(d.get('artist') or '').strip(),
+                        'variant': bool(d.get('variant')),
+                    }
+                except Exception:
+                    meta = None
+        if not meta:
+            meta = {'kind': 'song', 'title': stem, 'artist': '', 'variant': False}
+        cache[stem] = meta
+        logger.info(f"媒体识别: {stem} -> {meta}")
+        return meta
+
+    def _ask_llm_lyrics(self, meta: dict) -> Optional[str]:
+        title = meta.get('title') or ''
+        artist = meta.get('artist') or ''
+        if not title:
+            return None
+        prompt = (
+            f"请根据你的知识给出歌曲《{title}》{('（' + artist + '）') if artist else ''}的完整歌词。\n"
+            "只输出歌词正文，每句一行；不要解释、不要加标题或说明。\n"
+            "如果你无法确认完整准确的歌词，只输出 NO_LYRICS，不要编造。"
+        )
+        reply = self._opencode_chat("deepseek-v4.1-flash", prompt, timeout=60, session="music-lyrics-model")
+        if not reply:
+            return None
+        text = reply.strip()
+        if not text or 'NO_LYRICS' in text.upper():
+            return None
+        if any(k in text for k in ('无法提供', '无法确认', '抱歉', '不能提供', '版权')):
+            return None
+        text = re.sub(r'^```[a-zA-Z]*\s*', '', text)
+        text = re.sub(r'\s*```$', '', text).strip()
+        if len(text) < 30:
+            return None
+        return text
+
+    def _lyrics_from_asr(self, audio_path: Path, title: str, kind: str = "song") -> Optional[str]:
+        """使用 opencode mimo-v2.6-pro 做音频转写（歌曲转歌词，电影/课程转对白字幕）"""
+        try:
+            if not self._opencode_llm_config():
                 return None
 
-            # 文件过大或音频过长时分段转写，避免单次请求只返回一部分歌词
             audio_bytes = audio_path.read_bytes()
-            duration = 0.0
-            try:
-                import subprocess
-                _p = subprocess.run(
-                    ['ffprobe', '-v', 'error', '-show_entries', 'format=duration',
-                     '-of', 'default=noprint_wrappers=1:nokey=1', str(audio_path)],
-                    capture_output=True, text=True, timeout=10
-                )
-                duration = float(_p.stdout.strip() or 0)
-            except Exception:
-                duration = 0.0
+            duration = self._get_duration(audio_path)
             if len(audio_bytes) > 7_500_000 or duration > 180:
-                return self._asr_chunked(audio_path)
+                return self._asr_chunked(audio_path, kind=kind)
 
-            text = self._call_asr(audio_bytes)
+            text = self._call_asr(audio_bytes, kind=kind)
             if not text:
                 logger.info("ASR 返回空文本")
                 return None
 
-            # 获取音频时长，用于估算时间戳
-            duration = 0
-            try:
-                import subprocess
-                r = subprocess.run(
-                    ['ffprobe', '-v', 'error', '-show_entries', 'format=duration',
-                     '-of', 'default=noprint_wrappers=1:nokey=1', str(audio_path)],
-                    capture_output=True, text=True, timeout=10
-                )
-                duration = float(r.stdout.strip())
-            except Exception:
-                duration = 240  # 默认 4 分钟
-
-            # ASR 返回纯文本，按句末标点断行便于阅读，不做 LRC 时间戳
             raw_lines = [l.strip() for l in text.split('\n') if l.strip()]
             lines = []
             for l in raw_lines:
-                parts = re.split(r'(?<=[。！？；])', l)
-                for p in parts:
-                    p = p.strip()
-                    if p:
-                        lines.append(p)
-
+                parts = re.split(r'(?<=[。！？；.!?])', l)
+                for part in parts:
+                    part = part.strip()
+                    if part:
+                        lines.append(part)
             if not lines:
                 return None
 
@@ -685,38 +940,22 @@ class Downloader:
             logger.warning(f"ASR 歌词获取失败: {e}")
             return None
 
-    def _asr_chunked(self, audio_path: Path) -> Optional[str]:
-        """
-        分段 ASR 转写：将大文件切成多段，逐段送 ASR，拼接结果。
-
-        ASR 单次最多接受约 7.5MB 音频（base64 上限 10MB）。长音频
-        （如合集、演唱会）需切段处理，不能只截取开头。
-        """
+    def _asr_chunked(self, audio_path: Path, kind: str = "song") -> Optional[str]:
+        """分段 ASR 转写：长音频（歌曲 >3 分钟或大文件）切成 2 分钟一段再拼接。"""
         import subprocess
         import tempfile
 
-        # 获取音频时长
-        try:
-            r = subprocess.run(
-                ['ffprobe', '-v', 'error', '-show_entries', 'format=duration',
-                 '-of', 'default=noprint_wrappers=1:nokey=1', str(audio_path)],
-                capture_output=True, text=True, timeout=15
-            )
-            total_duration = float(r.stdout.strip())
-        except Exception:
-            total_duration = 0
-
+        total_duration = self._get_duration(audio_path)
         if total_duration <= 0:
             return None
 
-        # 每段约 2 分钟：模型单次处理越长越容易漏歌词/提前结束
         CHUNK_SEC = 120
         num_chunks = int(total_duration // CHUNK_SEC) + (
             1 if total_duration % CHUNK_SEC > 10 else 0
         )
-        num_chunks = max(1, min(num_chunks, 60))  # 最多 60 段（约 2 小时）
+        num_chunks = max(1, min(num_chunks, 60))
 
-        logger.info(f"  大文件({total_duration/60:.1f}分钟)，分 {num_chunks} 段转写")
+        logger.info(f"  长音频({total_duration/60:.1f}分钟)，分 {num_chunks} 段转写")
 
         all_lines = []
         for i in range(num_chunks):
@@ -740,14 +979,13 @@ class Downloader:
                     logger.info(f"  段 {i+1} 仍过大，跳过")
                     continue
 
-                text = self._call_asr(chunk_bytes)
+                text = self._call_asr(chunk_bytes, kind=kind)
                 if text:
-                    # 按句末标点断行
                     parts = re.split(r'(?<=[。！？；.!?])', text)
-                    for p in parts:
-                        p = p.strip()
-                        if p:
-                            all_lines.append(p)
+                    for part in parts:
+                        part = part.strip()
+                        if part:
+                            all_lines.append(part)
                     logger.info(f"  段 {i+1}/{num_chunks}: {len(text)} 字符")
                 else:
                     logger.info(f"  段 {i+1}/{num_chunks}: 无结果")
@@ -763,16 +1001,13 @@ class Downloader:
         logger.info(f"ASR 分段转写完成: {len(all_lines)} 行（{num_chunks} 段）")
         return '\n'.join(all_lines)
 
-    def _asr_openai_config(self):
-        """读取 opencode 共用的模型配置（/root/novel-generator/llm.json）。
-
-        返回 (api_url, api_key)。
-        """
+    def _opencode_llm_config(self):
+        """读取 opencode 共用的模型配置（/root/novel-generator/llm.json），返回 (api_url, api_key)。"""
         cfg_path = os.environ.get('OPENCODE_LLM_CONFIG', '/root/novel-generator/llm.json')
         try:
             cfg = json.loads(Path(cfg_path).read_text(encoding='utf-8'))
         except Exception as e:
-            logger.warning(f"读取 ASR 模型配置失败: {e}")
+            logger.warning(f"读取模型配置失败: {e}")
             return None
         api_url = str(cfg.get('api_url') or '').strip().rstrip('/')
         api_key = str(cfg.get('api_key') or '').strip()
@@ -780,22 +1015,28 @@ class Downloader:
             return None
         return api_url, api_key
 
-    def _call_asr(self, audio_bytes: bytes) -> Optional[str]:
-        """用 opencode 的 mimo-v2.6-pro 模型转写一段音频，返回纯文本或 None。"""
+    def _call_asr(self, audio_bytes: bytes, kind: str = "song") -> Optional[str]:
+        """用 opencode 的 mimo-v2.6-pro 模型转写一段音频（歌曲=歌词，电影/课程=对白字幕）"""
         import requests
 
-        cfg = self._asr_openai_config()
+        cfg = self._opencode_llm_config()
         if not cfg:
             logger.warning("ASR 模型配置缺失（/root/novel-generator/llm.json）")
             return None
         api_url, api_key = cfg
         model = "mimo-v2.6-pro"
         audio_b64 = base64.b64encode(audio_bytes).decode('utf-8')
-        prompt = (
-            "这是一段音频/歌曲片段。请从头到尾完整转写其中的人声歌词为中文文本，"
-            "保持原有顺序；重复出现的副歌、重复歌词也要逐次完整写出，不要省略、合并或跳过重复部分；"
-            "听不清的地方按发音记录。只输出转写结果，不要解释、不要加标题。"
-        )
+        if kind in ("movie", "course", "other"):
+            prompt = (
+                "这是一段视频/音频的节选。请把其中能听到的人声对白/讲解逐句完整转写为字幕文本，"
+                "保持原有顺序，一句一行；只输出转写结果，不要解释、不要加标题。"
+            )
+        else:
+            prompt = (
+                "这是一段音频/歌曲片段。请从头到尾完整转写其中的人声歌词为中文文本，"
+                "保持原有顺序；重复出现的副歌、重复歌词也要逐次完整写出，不要省略、合并或跳过重复部分；"
+                "听不清的地方按发音记录。只输出转写结果，不要解释、不要加标题。"
+            )
         body = {
             "model": model,
             "messages": [{
@@ -823,9 +1064,9 @@ class Downloader:
             text = (data.get("choices", [{}])[0]
                     .get("message", {}).get("content", "") or "").strip()
             if text:
-                logger.info(f"ASR({model}) 转写 {len(text)} 字符")
+                logger.info(f"ASR({model}/{kind}) 转写 {len(text)} 字符")
                 return text
-            logger.info(f"ASR({model}) 返回空文本")
+            logger.info(f"ASR({model}/{kind}) 返回空文本")
             return None
         except Exception as e:
             logger.warning(f"ASR({model}) 调用失败: {e}")

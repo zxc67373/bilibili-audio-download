@@ -406,7 +406,7 @@ function renderFilesList() {
                     </div>
                 </div>
                 <div class="file-actions">
-                    <button class="lyrics-btn" onclick="event.stopPropagation(); generateLyrics('${file.name.replace(/'/g, "\\'")}', this)" title="ASR 转写歌词">歌词</button>
+                    <button class="lyrics-btn" onclick="event.stopPropagation(); generateLyrics('${file.name.replace(/'/g, "\\'")}', this)" title="获取歌词/字幕（在线歌词库/模型/ASR）">歌词</button>
                     <a href="${api(`/download/${encodeURIComponent(file.name)}`)}" onclick="event.stopPropagation()" download>下载</a>
                     <button class="share-btn" onclick="event.stopPropagation(); shareFile('${file.name.replace(/'/g, "\\'")}')">分享</button>
                     <button onclick="event.stopPropagation(); deleteFile('${file.name.replace(/'/g, "\\'")}')">删除</button>
