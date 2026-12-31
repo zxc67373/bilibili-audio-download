@@ -110,6 +110,7 @@ let eventSource = null;
 
 // 歌单变量（区分用户歌单和播放列表）
 let currentPlaylist = [];
+let currentPlaylistId = null;  // null = 从曲库播放；否则为用户歌单 id
 let playlist = [];  // 文件列表
 let currentIndex = -1;
 let isPlaying = false;
@@ -350,6 +351,7 @@ function playPlaylistSong(playlistId, songIndex) {
 
     if (songIndex >= 0 && songIndex < songs.length) {
         currentPlaylist = songs;
+        currentPlaylistId = playlistId;
         currentIndex = songIndex;
         playTrack(songIndex);
     }
@@ -369,6 +371,7 @@ function playPlaylist(playlistId) {
 
     if (songs.length > 0) {
         currentPlaylist = songs;
+        currentPlaylistId = playlistId;
         currentIndex = 0;
         playTrack(0);
     } else {
@@ -406,7 +409,7 @@ function updateAddToPlaylistBtn() {
 function renderFilesList() {
     if (playlist.length > 0) {
         filesList.innerHTML = playlist.map((file, index) => `
-            <div class="file-item ${index === currentIndex ? 'active' : ''}" data-index="${index}">
+            <div class="file-item ${currentTrackName && file.name === currentTrackName ? 'active' : ''}" data-index="${index}">
                 <input type="checkbox" class="file-checkbox" data-index="${index}" onchange="updateAddToPlaylistBtn()">
                 <div class="file-cover">
                     ${file.cover ? `<img src="${file.cover}" alt="封面" onerror="this.style.display='none'">` : '<span class="file-icon">🎵</span>'}
@@ -433,6 +436,7 @@ function renderFilesList() {
                 if (e.target.type === 'checkbox') return;
                 const index = parseInt(item.dataset.index);
                 currentPlaylist = playlist;
+                currentPlaylistId = null;
                 playTrack(index);
             });
         });
@@ -566,6 +570,34 @@ function formatTime(seconds) {
     return `${mins}:${secs.toString().padStart(2, '0')}`;
 }
 
+// 按最新曲库对齐当前播放列表与下标。
+// 删除歌曲后列表会前移，若不按正在播放的文件名重定位下标，高亮会跳到下一首，
+// 播完切歌时还会按旧下标再跳过一首。
+function resyncCurrentPlaylist() {
+    let list = null;
+    if (currentPlaylistId) {
+        const up = userPlaylists.find(p => p.id === currentPlaylistId);
+        if (up) {
+            list = up.songs.map(n => playlist.find(f => f.name === n)).filter(Boolean);
+        } else {
+            currentPlaylistId = null;
+        }
+    }
+    if (!list) list = playlist;
+    currentPlaylist = list;
+
+    if (!currentTrackName) return;
+    const idx = list.findIndex(f => f.name === currentTrackName);
+    if (idx >= 0) {
+        currentIndex = idx;
+    } else if (currentIndex >= 0) {
+        // 正在播放的文件本身被删除：音频继续播完，
+        // 下标停在被删位置的前一项，结束后从该位置现在的那首歌接着播
+        const deletedAt = Math.min(currentIndex, list.length);
+        currentIndex = deletedAt - 1;
+    }
+}
+
 // 加载文件列表
 async function loadFiles() {
     try {
@@ -574,7 +606,7 @@ async function loadFiles() {
         const data = await response.json();
 
         playlist = data.files || [];
-        currentPlaylist = playlist; // 当前播放列表 = 文件列表
+        resyncCurrentPlaylist();
 
         const sub = document.getElementById('filesSubtitle');
         if (sub) sub.textContent = `已下载 ${playlist.length} 首音频`;
@@ -765,9 +797,10 @@ function playTrack(index) {
         playerSection.style.setProperty('--cover', 'none');
     }
 
-    // 高亮当前播放
-    document.querySelectorAll('.file-item').forEach((item, i) => {
-        item.classList.toggle('active', i === index);
+    // 高亮当前播放（按文件名匹配，歌单播放时下标与曲库列表不一致）
+    document.querySelectorAll('.file-item').forEach(item => {
+        const i = parseInt(item.dataset.index);
+        item.classList.toggle('active', playlist[i] && playlist[i].name === file.name);
     });
     progressBar.value = 0;
     updateRangeFill(progressBar);
