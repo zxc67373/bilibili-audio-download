@@ -977,8 +977,46 @@ async def list_files(request: Request = None):
         })
     # 按修改时间排序，最新的在前
     files.sort(key=lambda x: x['modified'], reverse=True)
+
+    # 应用用户自定义顺序：已排过的按记录顺序，新下载（未记录）的仍按时间排在最前
+    order = load_order()
+    if order:
+        by_name = {f['name']: f for f in files}
+        seen = set()
+        ordered = []
+        for n in order:
+            if n in by_name and n not in seen:
+                ordered.append(by_name[n])
+                seen.add(n)
+        files = [f for f in files if f['name'] not in seen] + ordered
+
     logger.info(f"[/files] 返回 {len(files)} 个文件")
     return {"files": files}
+
+
+@app.put("/order")
+async def update_order(songs: str = Form(...)):
+    """保存曲库自定义排序；只接受当前存在的 mp3 文件名"""
+    try:
+        names = json.loads(songs)
+    except Exception:
+        raise HTTPException(status_code=400, detail="无效的排序数据")
+    if not isinstance(names, list) or not all(isinstance(x, str) for x in names):
+        raise HTTPException(status_code=400, detail="无效的排序数据")
+    try:
+        existing = {f.name for f in DOWNLOADS_DIR.iterdir()
+                    if f.is_file() and f.suffix.lower() == ".mp3"}
+    except OSError:
+        existing = set()
+    clean = []
+    seen = set()
+    for n in names:
+        if n in existing and n not in seen:
+            seen.add(n)
+            clean.append(n)
+    save_order(clean)
+    logger.info(f"[/order] 保存曲库排序: {len(clean)} 首")
+    return {"order": clean}
 
 
 @app.get("/video/pages/{bvid}")
@@ -1214,12 +1252,38 @@ async def delete_file(filename: str, request: Request = None):
     except Exception as e:
         logger.warning(f"[{filename}] 清理歌单引用失败: {e}")
 
+    # 同步清理自定义排序中的记录
+    try:
+        _order = load_order()
+        if filename in _order:
+            save_order([x for x in _order if x != filename])
+    except Exception:
+        pass
+
     return {"message": "文件已删除"}
 
 
 # ========== 歌单管理接口 ==========
 
 PLAYLISTS_FILE = BASE_DIR / "playlists.json"
+ORDER_FILE = BASE_DIR / "order.json"
+
+
+def load_order() -> list:
+    """曲库自定义排序（文件名列表）；未记录的文件按默认规则排在最前"""
+    if ORDER_FILE.exists():
+        try:
+            data = json.loads(ORDER_FILE.read_text(encoding='utf-8'))
+            if isinstance(data, list):
+                return [x for x in data if isinstance(x, str)]
+        except Exception:
+            pass
+    return []
+
+
+def save_order(names: list):
+    ORDER_FILE.write_text(json.dumps(names, ensure_ascii=False, indent=2), encoding='utf-8')
+
 
 def load_playlists() -> list:
     """从文件加载歌单数据"""
@@ -1322,6 +1386,29 @@ async def add_songs_to_playlist(playlist_id: str, songs: str = Form(...)):
                     p["songs"].append(song)
             save_playlists(playlists)
             return {"playlist": p}
+
+    raise HTTPException(status_code=404, detail="歌单不存在")
+
+@app.put("/playlists/{playlist_id}/songs")
+async def reorder_playlist_songs(playlist_id: str, songs: str = Form(...)):
+    """调整歌单内歌曲顺序（必须是原歌曲集合的一个排列）"""
+    try:
+        order = json.loads(songs)
+    except Exception:
+        raise HTTPException(status_code=400, detail="无效的排序数据")
+    if not isinstance(order, list) or not all(isinstance(x, str) for x in order):
+        raise HTTPException(status_code=400, detail="无效的排序数据")
+
+    playlists = load_playlists()
+    for p in playlists:
+        if p["id"] == playlist_id:
+            current = list(p.get("songs") or [])
+            if len(order) == len(current) and set(order) == set(current):
+                p["songs"] = order
+                save_playlists(playlists)
+                logger.info(f"[{playlist_id}] 调整歌单顺序: {len(order)} 首")
+                return {"playlist": p}
+            raise HTTPException(status_code=400, detail="歌单歌曲不一致，请刷新后重试")
 
     raise HTTPException(status_code=404, detail="歌单不存在")
 

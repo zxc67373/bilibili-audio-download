@@ -314,12 +314,13 @@ function renderPlaylistSongs(userPlaylist) {
     }
 
     return songs.map((file, idx) => `
-        <div class="playlist-song-item" data-playlist-id="${userPlaylist.id}" data-song-index="${idx}">
+        <div class="playlist-song-item" data-playlist-id="${userPlaylist.id}" data-song-index="${idx}" data-drag-key="${escapeAttr(file.name)}">
+            <span class="drag-handle" title="拖动排序" aria-label="拖动排序">⋮⋮</span>
             <div class="song-cover">
                 ${file.cover ? `<img src="${file.cover}" alt="封面" onerror="this.style.display='none'">` : '<span class="file-icon">🎵</span>'}
             </div>
             <span class="song-name" title="${escapeAttr(file.name.replace(/\.(mp3|m4a)$/i, ''))}">${escapeHtml(file.name.replace(/\.(mp3|m4a)$/i, ''))}</span>
-            <button class="song-remove" data-playlist-id="${userPlaylist.id}" data-song-name="${escapeHtml(file.name)}" title="从歌单移除">✕</button>
+            <button class="song-remove" data-playlist-id="${userPlaylist.id}" data-song-name="${escapeAttr(file.name)}" title="从歌单移除">✕</button>
         </div>
     `).join('');
 }
@@ -411,7 +412,8 @@ function updateAddToPlaylistBtn() {
 function renderFilesList() {
     if (playlist.length > 0) {
         filesList.innerHTML = playlist.map((file, index) => `
-            <div class="file-item ${currentTrackName && file.name === currentTrackName ? 'active' : ''}" data-index="${index}">
+            <div class="file-item ${currentTrackName && file.name === currentTrackName ? 'active' : ''}" data-index="${index}" data-drag-key="${escapeAttr(file.name)}">
+                <span class="drag-handle" title="拖动排序" aria-label="拖动排序">⋮⋮</span>
                 <input type="checkbox" class="file-checkbox" data-index="${index}" onchange="updateAddToPlaylistBtn()">
                 <div class="file-cover">
                     ${file.cover ? `<img src="${file.cover}" alt="封面" onerror="this.style.display='none'">` : '<span class="file-icon">🎵</span>'}
@@ -435,7 +437,7 @@ function renderFilesList() {
         // 添加点击播放事件
         document.querySelectorAll('.file-item').forEach(item => {
             item.addEventListener('click', (e) => {
-                if (e.target.type === 'checkbox') return;
+                if (e.target.type === 'checkbox' || e.target.closest('.drag-handle')) return;
                 const index = parseInt(item.dataset.index);
                 currentPlaylist = playlist;
                 currentPlaylistId = null;
@@ -597,6 +599,135 @@ function resyncCurrentPlaylist() {
         // 下标停在被删位置的前一项，结束后从该位置现在的那首歌接着播
         const deletedAt = Math.min(currentIndex, list.length);
         currentIndex = deletedAt - 1;
+    }
+}
+
+// ===== 拖动排序（指针事件，鼠标/触屏通用）=====
+function initDragSort(container, itemSelector, onReorder) {
+    if (!container || container.dataset.dragSortBound) return;
+    container.dataset.dragSortBound = '1';
+    let dragEl = null, pointerId = null, startOrder = null, moved = false, lastY = 0;
+
+    container.addEventListener('pointerdown', (e) => {
+        const handle = e.target.closest('.drag-handle');
+        if (!handle || !container.contains(handle)) return;
+        const item = handle.closest(itemSelector);
+        if (!item || !container.contains(item)) return;
+        e.preventDefault();
+        e.stopPropagation();
+        dragEl = item;
+        pointerId = e.pointerId;
+        lastY = e.clientY;
+        moved = false;
+        // 以拖拽项的实际父容器为排序范围（歌单内歌曲的兄弟节点是各自 detail，而非整个 playlistList）
+        startOrder = [...item.parentElement.children]
+            .filter(el => el.matches(itemSelector))
+            .map(el => el.dataset.dragKey);
+        dragEl.classList.add('dragging');
+        try { handle.setPointerCapture(pointerId); } catch (_) {}
+        document.addEventListener('pointermove', onMove);
+        document.addEventListener('pointerup', onUp);
+        document.addEventListener('pointercancel', onUp);
+    });
+
+    function onMove(e) {
+        if (!dragEl || (e.pointerId !== undefined && e.pointerId !== pointerId)) return;
+        e.preventDefault();
+        const y = e.clientY;
+        if (Math.abs(y - lastY) > 1) moved = true;
+        lastY = y;
+        const parent = dragEl.parentElement;
+        const items = [...parent.children].filter(el => el !== dragEl && el.matches(itemSelector));
+        let target = null;
+        for (const el of items) {
+            const r = el.getBoundingClientRect();
+            if (y < r.top + r.height / 2) { target = el; break; }
+        }
+        if (target) {
+            if (dragEl.nextElementSibling !== target) parent.insertBefore(dragEl, target);
+        } else if (items.length) {
+            const last = items[items.length - 1];
+            if (last.nextElementSibling !== dragEl) last.after(dragEl);
+        }
+        // 靠近视口上下边缘自动滚动
+        if (y < 80) window.scrollBy(0, -14);
+        else if (y > window.innerHeight - 80) window.scrollBy(0, 14);
+    }
+
+    function onUp(e) {
+        if (!dragEl || (e && e.pointerId !== undefined && e.pointerId !== pointerId)) return;
+        document.removeEventListener('pointermove', onMove);
+        document.removeEventListener('pointerup', onUp);
+        document.removeEventListener('pointercancel', onUp);
+        const el = dragEl;
+        dragEl = null;
+        pointerId = null;
+        el.classList.remove('dragging');
+        const endOrder = [...el.parentElement.children]
+            .filter(x => x.matches(itemSelector))
+            .map(x => x.dataset.dragKey);
+        // 拖动结束后吞掉随后的 click，避免误触播放
+        if (moved) {
+            const swallow = (ev) => { ev.stopPropagation(); ev.preventDefault(); };
+            container.addEventListener('click', swallow, { capture: true, once: true });
+            setTimeout(() => container.removeEventListener('click', swallow, { capture: true }), 350);
+        }
+        if (moved && startOrder && startOrder.join('\n') !== endOrder.join('\n')) {
+            onReorder(endOrder, el);
+        }
+    }
+}
+
+// 保存曲库排序
+async function saveLibraryOrder(names) {
+    try {
+        const resp = await fetch(api('/order'), {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+            body: `songs=${encodeURIComponent(JSON.stringify(names))}`
+        });
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        const byName = new Map(playlist.map(f => [f.name, f]));
+        const next = names.map(n => byName.get(n)).filter(Boolean);
+        playlist.forEach(f => { if (!names.includes(f.name)) next.push(f); });
+        playlist = next;
+        resyncCurrentPlaylist();
+        renderFilesList();   // 重建 data-index 与事件绑定
+    } catch (e) {
+        console.error('保存曲库排序失败:', e);
+        alert('保存排序失败，恢复原顺序');
+        await loadFiles();
+    }
+}
+
+// 保存歌单内排序
+async function savePlaylistOrder(names, playlistId) {
+    const up = userPlaylists.find(p => p.id === playlistId);
+    if (!up) return;
+    const prev = up.songs.slice();
+    try {
+        const resp = await fetch(api(`/playlists/${playlistId}/songs`), {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+            body: `songs=${encodeURIComponent(JSON.stringify(names))}`
+        });
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        const data = await resp.json();
+        up.songs = (data.playlist && data.playlist.songs) ? data.playlist.songs : names;
+        const detail = document.getElementById(`detail-${playlistId}`);
+        if (detail) {
+            detail.querySelectorAll('.playlist-song-item').forEach((it, i) => {
+                it.dataset.songIndex = i;
+            });
+        }
+        if (currentPlaylistId === playlistId) {
+            resyncCurrentPlaylist();   // 正在播放该歌单时，下一首按新顺序走
+        }
+    } catch (e) {
+        console.error('保存歌单排序失败:', e);
+        up.songs = prev;
+        alert('保存排序失败，恢复原顺序');
+        await loadPlaylists();
     }
 }
 
@@ -1321,11 +1452,17 @@ document.addEventListener('DOMContentLoaded', () => {
     loadPlaylists();
     renderPlaylists();
 
+    // 拖动排序：曲库 + 歌单内歌曲
+    initDragSort(filesList, '.file-item', (names) => saveLibraryOrder(names));
+    initDragSort(playlistList, '.playlist-song-item', (names, el) => {
+        if (el && el.dataset.playlistId) savePlaylistOrder(names, el.dataset.playlistId);
+    });
+
     // 歌单事件委托（处理歌曲点击和删除）
     playlistList.addEventListener('click', (e) => {
         // 处理歌曲点击播放
         const songItem = e.target.closest('.playlist-song-item');
-        if (songItem && !e.target.closest('.song-remove')) {
+        if (songItem && !e.target.closest('.song-remove') && !e.target.closest('.drag-handle')) {
             const playlistId = songItem.dataset.playlistId;
             const songIndex = parseInt(songItem.dataset.songIndex);
             playPlaylistSong(playlistId, songIndex);
