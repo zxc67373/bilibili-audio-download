@@ -148,10 +148,13 @@ app.mount("/covers", StaticFiles(directory=str(COVERS_DIR)), name="covers")
 async def no_cache_static(request: Request, call_next):
     response = await call_next(request)
     path = request.url.path
-    if path == "/" or path.startswith(("/static", "/covers")):
+    if path == "/" or path.startswith("/static"):
         response.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
         response.headers["Pragma"] = "no-cache"
         response.headers["Expires"] = "0"
+    elif path.startswith("/covers"):
+        # 封面按歌曲标题命名且 URL 带 ?v=mtime 版本号，可放心让浏览器缓存
+        response.headers["Cache-Control"] = "public, max-age=86400"
     return response
 
 
@@ -859,6 +862,15 @@ async def download_file(filename: str, request: Request = None):
         logger.warning(f"[{filename}] 文件不存在, 客户端: {client_ip}")
         raise HTTPException(status_code=404, detail="文件不存在")
 
+    # 经由 nginx 访问时，校验通过后交给内部 location /_audio/ 直出：
+    # nginx sendfile + 原生 Range 处理，不再经过 Python 事件循环逐块搬运
+    # （大文件在 2Mbps 出口上浏览器会整段预取，后端单线程会被拖慢后续切歌/拖动）
+    if request and (request.headers.get("x-real-ip") or request.headers.get("x-forwarded-prefix")):
+        return Response(
+            status_code=200,
+            headers={"X-Accel-Redirect": "/_audio/" + quote(filename, safe="")},
+        )
+
     # 获取文件大小
     file_size = file_path.stat().st_size
 
@@ -895,7 +907,7 @@ async def download_file(filename: str, request: Request = None):
                     f.seek(start)
                     remaining = length
                     while remaining > 0:
-                        chunk = f.read(min(8192, remaining))
+                        chunk = f.read(min(65536, remaining))
                         if not chunk:
                             break
                         remaining -= len(chunk)
@@ -950,6 +962,8 @@ async def list_files(request: Request = None):
         # 没有匹配封面时使用默认封面
         if not has_cover:
             cover_name = "default_cover.jpg"
+            cover_path = COVERS_DIR / cover_name
+        cover_ver = int(cover_path.stat().st_mtime) if cover_path.exists() else 0
 
         # 检查是否有歌词
         has_lyrics = (DOWNLOADS_DIR / (f.stem + ".lrc")).exists()
@@ -958,7 +972,7 @@ async def list_files(request: Request = None):
             "name": f.name,
             "size": f.stat().st_size,
             "modified": f.stat().st_mtime,
-            "cover": f"/covers/{cover_name}",
+            "cover": f"/covers/{cover_name}?v={cover_ver}",
             "has_lyrics": has_lyrics,
         })
     # 按修改时间排序，最新的在前
@@ -1607,6 +1621,11 @@ async def share_audio(token: str, request: Request):
     if status != 'ok' or file_path is None:
         raise HTTPException(status_code=404, detail="分享不存在")
     file_size = file_path.stat().st_size
+    if request.headers.get("x-real-ip") or request.headers.get("x-forwarded-prefix"):
+        return Response(
+            status_code=200,
+            headers={"X-Accel-Redirect": "/_audio/" + quote(filename, safe="")},
+        )
     range_header = request.headers.get("Range")
     base_headers = {
         "Content-Disposition": f"inline; filename*=UTF-8''{quote(filename)}",
@@ -1626,7 +1645,7 @@ async def share_audio(token: str, request: Request):
                     f.seek(start)
                     remaining = length
                     while remaining > 0:
-                        chunk = f.read(min(8192, remaining))
+                        chunk = f.read(min(65536, remaining))
                         if not chunk:
                             break
                         remaining -= len(chunk)

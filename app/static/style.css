@@ -527,6 +527,7 @@ a:hover { text-decoration: underline; }
     white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
 .player-artist { font-size: 12px; color: var(--muted); margin-top: 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.player-section.buffering .player-artist { color: var(--gold, #f2c46d); }
 
 .player-middle { display: flex; flex-direction: column; align-items: center; gap: 5px; min-width: 0; width: 100%; }
 .player-controls { display: flex; align-items: center; gap: 10px; }

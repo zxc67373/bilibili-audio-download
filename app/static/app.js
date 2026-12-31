@@ -38,6 +38,7 @@ const filesList = document.getElementById('filesList');
 // 播放器元素
 const playerSection = document.getElementById('playerSection');
 const playerTitle = document.getElementById('playerTitle');
+const playerArtist = document.getElementById('playerArtist');
 const playBtn = document.getElementById('playBtn');
 const prevBtn = document.getElementById('prevBtn');
 const nextBtn = document.getElementById('nextBtn');
@@ -114,6 +115,7 @@ let currentPlaylistId = null;  // null = 从曲库播放；否则为用户歌单
 let playlist = [];  // 文件列表
 let currentIndex = -1;
 let isPlaying = false;
+let pendingSeek = null;   // 拖动/跳转后等待 seeked 的目标时间，避免旧时间回弹进度条
 let selectedFiles = new Set();
 let userPlaylists = [];
 
@@ -777,6 +779,9 @@ function playTrack(index) {
     currentIndex = index;
     const file = currentPlaylist[index];
     currentTrackName = file.name;
+    pendingSeek = null;
+    // 换歌时立即给出加载反馈，等待 canplay/playing 事件解除
+    setBuffering(true);
     const audioSrc = `/download/${encodeURIComponent(file.name)}`;
 
     audioPlayer.src = audioSrc;
@@ -891,7 +896,33 @@ function updatePlayState(playing) {
     playBtn.classList.toggle('playing', playing);
     playBtn.setAttribute('aria-label', playing ? '暂停' : '播放');
     vinylRecord.classList.toggle('playing', playing);
+    if (!isBuffering) {
+        setPlayerStatus(currentTrackName ? (playing ? '正在播放' : '已暂停') : PLAYER_IDLE_TEXT);
+    }
 }
+
+// ===== 播放器状态提示（缓冲中 / 正在播放 / 已暂停）=====
+const PLAYER_IDLE_TEXT = '从曲库选一首开始播放';
+let isBuffering = false;
+
+function setPlayerStatus(text) {
+    if (playerArtist) playerArtist.textContent = text;
+}
+
+function setBuffering(on) {
+    isBuffering = !!on;
+    playerSection.classList.toggle('buffering', isBuffering);
+    if (isBuffering) {
+        setPlayerStatus('缓冲中…');
+    } else {
+        setPlayerStatus(currentTrackName ? (isPlaying ? '正在播放' : '已暂停') : PLAYER_IDLE_TEXT);
+    }
+}
+
+audioPlayer.addEventListener('waiting', () => setBuffering(true));
+audioPlayer.addEventListener('playing', () => setBuffering(false));
+audioPlayer.addEventListener('canplay', () => { if (isBuffering && !audioPlayer.seeking) setBuffering(false); });
+audioPlayer.addEventListener('error', () => { pendingSeek = null; setBuffering(false); });
 
 // 根据 range 当前值刷新已填充轨道（CSS 变量 --val）
 function updateRangeFill(el) {
@@ -940,7 +971,8 @@ let isDragging = false;
 let wasPlayingBeforeDrag = false;
 
 audioPlayer.addEventListener('timeupdate', () => {
-    if (!isDragging) {
+    // 拖动中或 seek 尚未完成时不让旧的 currentTime 把进度条弹回去
+    if (!isDragging && pendingSeek == null) {
         const current = audioPlayer.currentTime;
         currentTimeEl.textContent = formatTime(current);
         progressBar.value = current;
@@ -949,35 +981,50 @@ audioPlayer.addEventListener('timeupdate', () => {
     updateLyrics();
 });
 
-// 进度条 - 拖动时不暂停，让播放自然继续
-progressBar.addEventListener('mousedown', (e) => {
+// 跳转完成后再恢复进度条跟随，并显示实际落点
+audioPlayer.addEventListener('seeked', () => {
+    pendingSeek = null;
+    const current = audioPlayer.currentTime;
+    currentTimeEl.textContent = formatTime(current);
+    progressBar.value = current;
+    updateRangeFill(progressBar);
+});
+
+// 进度条 - 拖动时只更新显示，松手才真正跳转
+function commitSeek() {
+    isDragging = false;
+    const newTime = parseFloat(progressBar.value);
+    if (isNaN(newTime)) return;
+    currentTimeEl.textContent = formatTime(newTime);
+    updateRangeFill(progressBar);
+    // 点位没变时浏览器不会触发 seeked，不能挂起等待
+    if (Math.abs(newTime - audioPlayer.currentTime) < 0.05) return;
+    pendingSeek = newTime;
+    audioPlayer.currentTime = newTime;
+    if (isPlaying) setBuffering(true);   // 等待 seeked/playing 解除
+    // 兜底：极端情况下 seeked 未触发，避免进度条永久停止跟随
+    setTimeout(() => { if (pendingSeek === newTime) pendingSeek = null; }, 3000);
+}
+
+progressBar.addEventListener('mousedown', () => {
     isDragging = true;
 });
 
-progressBar.addEventListener('input', (e) => {
+progressBar.addEventListener('input', () => {
     const newTime = parseFloat(progressBar.value);
     currentTimeEl.textContent = formatTime(newTime);
     updateRangeFill(progressBar);
-    // 只更新显示，不设置 audioPlayer.currentTime
-    // 让音频自然播放到新位置
 });
 
-progressBar.addEventListener('mouseup', (e) => {
-    if (isDragging) {
-        const newTime = parseFloat(progressBar.value);
-        console.log('[进度条] mouseup, 跳转至:', newTime);
-        audioPlayer.currentTime = newTime;
-        isDragging = false;
-    }
+// change 覆盖鼠标松开、键盘方向键、触屏抬起
+progressBar.addEventListener('change', commitSeek);
+
+progressBar.addEventListener('mouseup', () => {
+    if (isDragging) commitSeek();
 });
 
-progressBar.addEventListener('mouseleave', (e) => {
-    if (isDragging) {
-        const newTime = parseFloat(progressBar.value);
-        console.log('[进度条] mouseleave, 跳转至:', newTime);
-        audioPlayer.currentTime = newTime;
-        isDragging = false;
-    }
+progressBar.addEventListener('mouseleave', () => {
+    if (isDragging) commitSeek();
 });
 
 // 音量控制
