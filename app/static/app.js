@@ -90,6 +90,7 @@ const searchBtn = document.getElementById('searchBtn');
 const searchResults = document.getElementById('searchResults');
 const searchModeButtons = document.querySelectorAll('.search-mode-btn');
 const searchLoadMore = document.getElementById('searchLoadMore');
+const searchClearBtn = document.getElementById('searchClearBtn');
 
 // 搜索状态
 let searchMode = 'video';  // 'video' | 'author'
@@ -98,6 +99,7 @@ let searchKeyword = '';
 let searchLoading = false;
 let searchHasMore = false;
 let searchSeenBvids = new Set();
+let searchRequestSeq = 0;
 
 const SEARCH_PLACEHOLDERS = {
     video: '搜索 Bilibili 视频...',
@@ -1187,6 +1189,10 @@ shareModal.addEventListener('click', (e) => {
 });
 
 window.shareFile = shareFile;
+document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && searchResults.classList.contains('has-content')) resetSearchUI();
+});
+
 window.deleteFile = deleteFile;
 window.clearLyrics = clearLyrics;
 window.deletePlaylist = deletePlaylist;
@@ -1295,11 +1301,13 @@ searchLoadMore.addEventListener('click', () => {
 
 async function loadMoreResults() {
     searchLoading = true;
+    const seq = searchRequestSeq;
     searchLoadMore.classList.add('loading');
     searchLoadMore.disabled = true;
     try {
         const cursor = (searchMode === 'author') ? searchAuthorPage : searchPages;
         const data = await fetchSearchPage(searchKeyword, cursor);
+        if (seq !== searchRequestSeq) return;
         const results = data.results || [];
         searchHasMore = !!data.has_more;
         // 用 bvid 去重后再追加
@@ -1312,12 +1320,15 @@ async function loadMoreResults() {
         renderSearchResults(fresh, true);
         updateLoadMore();
     } catch (error) {
+        if (seq !== searchRequestSeq) return;
         console.error('加载更多失败:', error);
         searchLoadMore.textContent = '加载失败，点击重试';
     } finally {
-        searchLoading = false;
-        searchLoadMore.classList.remove('loading');
-        searchLoadMore.disabled = false;
+        if (seq === searchRequestSeq) {
+            searchLoading = false;
+            searchLoadMore.classList.remove('loading');
+            searchLoadMore.disabled = false;
+        }
     }
 }
 
@@ -1337,6 +1348,40 @@ async function fetchSearchPage(keyword, pagesOrPage) {
     return response.json();
 }
 
+// 取消搜索 / 收起搜索结果
+function resetSearchUI() {
+    searchRequestSeq++;
+    searchInput.value = '';
+    searchKeyword = '';
+    searchLoading = false;
+    searchHasMore = false;
+    searchSeenBvids = new Set();
+    searchResults.innerHTML = '';
+    searchResults.style.display = 'none';
+    searchResults.classList.remove('has-content');
+    searchLoadMore.style.display = 'none';
+    searchLoadMore.classList.remove('loading');
+    searchLoadMore.disabled = false;
+    updateSearchClearBtn();
+}
+
+function updateSearchClearBtn() {
+    const show = !!(searchInput.value || '').trim() || searchResults.classList.contains('has-content');
+    searchClearBtn.style.display = show ? 'inline-block' : 'none';
+}
+
+searchInput.addEventListener('input', updateSearchClearBtn);
+searchInput.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') {
+        resetSearchUI();
+        searchInput.blur();
+    }
+});
+searchClearBtn.addEventListener('click', () => {
+    resetSearchUI();
+    searchInput.focus();
+});
+
 // 执行搜索
 async function performSearch() {
     const keyword = searchInput.value.trim();
@@ -1351,6 +1396,8 @@ async function performSearch() {
     }
     if (searchLoading) return;
 
+    searchLoading = true;
+    const seq = ++searchRequestSeq;
     // 重置状态
     searchKeyword = keyword;
     searchPages = 3;
@@ -1365,10 +1412,12 @@ async function performSearch() {
     searchResults.classList.add('has-content');
     searchLoadMore.style.display = 'none';
     searchLoadMore.textContent = '看更多结果';
+    updateSearchClearBtn();
 
     try {
         const cursor = (searchMode === 'author') ? searchAuthorPage : searchPages;
         const data = await fetchSearchPage(keyword, cursor);
+        if (seq !== searchRequestSeq) return;
         const results = (data.results || []).filter(r => {
             if (!r.bvid) return true;
             if (searchSeenBvids.has(r.bvid)) return false;
@@ -1396,9 +1445,15 @@ async function performSearch() {
         }
         updateLoadMore();
     } catch (error) {
+        if (seq !== searchRequestSeq) return;
         console.error('搜索失败:', error);
         searchResults.innerHTML = '<div class="search-empty">搜索失败，请重试</div>';
         searchLoadMore.style.display = 'none';
+    } finally {
+        if (seq === searchRequestSeq) {
+            searchLoading = false;
+            updateSearchClearBtn();
+        }
     }
 }
 

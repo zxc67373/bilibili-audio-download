@@ -307,6 +307,12 @@ a:hover { text-decoration: underline; }
 }
 .search-mode-btn:hover { color: var(--text); }
 .search-mode-btn.active { background: var(--amber); color: #12100b; font-weight: 650; }
+.search-clear-btn {
+    flex: 0 0 auto; border: 1px solid var(--line); background: transparent;
+    color: var(--muted); font-size: 12px; border-radius: 8px; padding: 5px 9px;
+    line-height: 1.4;
+}
+.search-clear-btn:hover { color: var(--text); border-color: var(--line-strong); }
 
 .search-results {
     margin-top: 10px;
