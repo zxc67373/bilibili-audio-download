@@ -102,6 +102,10 @@ class Downloader:
         # 封面文件夹放在 downloads 目录下
         self.covers_dir = self.download_dir / "covers"
         self.covers_dir.mkdir(parents=True, exist_ok=True)
+        # 下载串行锁：同一视频被重复点击/重试时，多个任务会写同一个
+        # 「标题.part / 标题.m4a」临时文件，yt-dlp 改名时互相踩踏
+        # （.part 被另一个任务先改名走 → Errno 2 No such file or directory）。
+        self._download_lock = threading.Lock()
 
     # ========== B 站 API 兜底 ==========
     # 当 bilibili.com/video/ 网页被风控（HTTP 412）时，yt-dlp 完全无法工作，
@@ -324,6 +328,20 @@ class Downloader:
         return hook
 
     def download(self, url: str, task_id: str) -> Optional[str]:
+        """下载入口：串行执行，避免并发任务写同一临时文件互相踩踏"""
+        if not self._download_lock.acquire(blocking=False):
+            logger.info(f"[{task_id}] 已有下载在进行，排队等待…")
+            task_manager.update_task(
+                task_id, status='pending', progress=0,
+                message="排队中，等待前一个下载完成…"
+            )
+            self._download_lock.acquire()
+        try:
+            return self._download_locked(url, task_id)
+        finally:
+            self._download_lock.release()
+
+    def _download_locked(self, url: str, task_id: str) -> Optional[str]:
         """
         下载视频音频
 
@@ -1019,11 +1037,22 @@ class Downloader:
         for char in illegal_chars:
             filename = filename.replace(char, '_')
 
-        # 限制长度
-        if len(filename) > 100:
-            filename = filename[:100]
+        filename = filename.strip()
+        # 限制长度：Linux 单个文件名上限 255 字节（UTF-8 中文 3 字节/字），
+        # 还要给 ".m4a.part"、"_cover_temp.jpg" 等后缀留空间，按字节截断到 180。
+        max_bytes = 180
+        if len(filename.encode('utf-8')) > max_bytes:
+            out = []
+            used = 0
+            for ch in filename:
+                b = len(ch.encode('utf-8'))
+                if used + b > max_bytes:
+                    break
+                out.append(ch)
+                used += b
+            filename = ''.join(out).rstrip()
 
-        return filename.strip()
+        return filename
 
 
 # 创建全局下载器实例
