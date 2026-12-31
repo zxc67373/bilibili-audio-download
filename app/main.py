@@ -212,26 +212,28 @@ async def start_download(url: str = Form(...), request: Request = None):
         raise HTTPException(status_code=400, detail="请输入有效的Bilibili视频链接")
 
     # 创建任务
-    task_id = task_manager.create_task()
+    task_id = task_manager.create_task(url=url)
     logger.info(f"[{req_id}] ========== 新建下载任务 ==========")
     logger.info(f"[{req_id}] 任务ID: {task_id}")
     logger.info(f"[{req_id}] 客户端IP: {client_ip}")
     logger.info(f"[{req_id}] 视频URL: {url}")
 
-    # 在后台线程中执行下载（不阻塞异步循环）
-    # download() 内部已处理业务异常；这里兜底防止意外异常冒泡成 500，
-    # 同时确保任务状态一定会落到终态，前端 SSE 不会一直等待。
+    # 后台线程执行下载，立即返回 task_id（前端轮询任务列表查看排队/进度/失败）
+    # download() 内部已处理业务异常；这里兜底防止意外异常导致任务永远停在非终态。
     loop = asyncio.get_event_loop()
-    try:
-        await loop.run_in_executor(None, downloader.download, url, task_id)
-    except Exception as e:
-        logger.error(f"[{req_id}] 下载线程异常: {e}")
-        task_manager.update_task(
-            task_id, status='error', progress=0,
-            message=f"下载失败: {e}", error=str(e)
-        )
 
-    logger.info(f"[{req_id}] 任务已加入队列，等待下载完成...")
+    def _run_download():
+        try:
+            downloader.download(url, task_id)
+        except Exception as e:
+            logger.error(f"[{req_id}] 下载线程异常: {e}")
+            task_manager.update_task(
+                task_id, status='error', progress=0,
+                message=f"下载失败: {e}", error=str(e)
+            )
+
+    loop.run_in_executor(None, _run_download)
+    logger.info(f"[{req_id}] 任务已加入队列")
     return {"task_id": task_id, "message": "下载任务已启动"}
 
 
@@ -734,6 +736,32 @@ async def search_author(name: str, page: int = 1, page_size: int = 20,
         raise HTTPException(status_code=500, detail=f"作者搜索失败: {str(e)}")
 
 
+@app.get("/progress")
+async def list_progress_tasks():
+    """下载任务列表：排队中 / 下载中 / 转换中 / 已完成 / 失败，用于下载中心展示与重试"""
+    tasks = task_manager.list_tasks()
+    active = [t for t in tasks if t.get("status") in ("downloading", "converting")]
+    pending = sorted([t for t in tasks if t.get("status") == "pending"],
+                     key=lambda t: t.get("created_at") or "")
+    for idx, t in enumerate(pending):
+        t["queue_position"] = len(active) + idx + 1
+    fields = ("id", "url", "title", "status", "progress", "message",
+              "filename", "error", "created_at", "queue_position")
+    return {"tasks": [{k: t.get(k) for k in fields} for t in tasks]}
+
+
+@app.delete("/progress/{task_id}")
+async def delete_progress_task(task_id: str):
+    """清除已结束（完成/失败）的任务记录"""
+    task = task_manager.get_task(task_id)
+    if not task:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    if task.get("status") not in ("complete", "error"):
+        raise HTTPException(status_code=409, detail="任务尚未结束，无法清除")
+    task_manager.remove_task(task_id)
+    return {"message": "已清除"}
+
+
 @app.get("/progress/{task_id}")
 async def get_progress(task_id: str, request: Request = None):
     """
@@ -778,9 +806,8 @@ async def get_progress(task_id: str, request: Request = None):
                 yield f"data: {json.dumps(data)}\n\n"
 
             # 如果任务完成或出错，发送完成后退出
+            # 任务保留在 task_manager 中供下载中心展示/重试（TTL 自动清理）
             if status in ['complete', 'error']:
-                # 结果已推送给前端，任务不再需要驻留内存
-                task_manager.remove_task(task_id)
                 break
 
             await asyncio.sleep(1)

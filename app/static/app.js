@@ -33,6 +33,9 @@ const successText = document.getElementById('successText');
 const downloadLink = document.getElementById('downloadLink');
 const errorContainer = document.getElementById('errorContainer');
 const errorText = document.getElementById('errorText');
+const taskCenterEl = document.getElementById('taskCenter');
+const taskListEl = document.getElementById('taskList');
+const clearDoneTasksBtn = document.getElementById('clearDoneTasksBtn');
 const filesList = document.getElementById('filesList');
 
 // 播放器元素
@@ -1191,12 +1194,11 @@ downloadForm.addEventListener('submit', async (e) => {
         return;
     }
 
-    // 重置 UI
     hideAllContainers();
     setButtonLoading(true);
 
     try {
-        // 启动下载任务
+        // 启动下载任务（后端立即返回 task_id，进度在下方任务列表轮询展示）
         const response = await fetch(api('/download'), {
             method: 'POST',
             headers: {
@@ -1206,25 +1208,169 @@ downloadForm.addEventListener('submit', async (e) => {
         });
 
         const data = await response.json();
-
         if (!response.ok) {
             throw new Error(data.detail || '启动下载失败');
         }
-
-        // 显示进度条
-        showProgress();
-        progressText.textContent = '正在连接...';
-        progressPercent.textContent = '0%';
-        progressFill.style.width = '0%';
-
-        // 监听进度
-        startProgressListener(data.task_id);
-
+        urlInput.value = '';
+        await refreshTasks();
     } catch (error) {
         showError(error.message);
+    } finally {
         setButtonLoading(false);
     }
 });
+
+// ===== 下载任务中心：排队 / 下载中 / 转换中 / 已完成 / 失败可重试 =====
+let taskCache = [];
+let taskRenderSig = '';
+const taskCompletedSeen = new Set();
+let taskPollTimer = null;
+let tasksInitialized = false;
+
+const TASK_STATUS_LABEL = {
+    pending: '排队中',
+    downloading: '下载中',
+    converting: '转换中',
+    complete: '已完成',
+    error: '下载失败',
+};
+
+function taskDisplayName(t) {
+    if (t.title) return t.title;
+    if (t.filename) return String(t.filename).replace(/\.(mp3|m4a)$/i, '');
+    if (t.url) return String(t.url).replace(/^https?:\/\/(www\.)?/i, '');
+    return '下载任务';
+}
+
+function renderTaskList() {
+    if (!taskCenterEl || !taskListEl) return;
+    const tasks = taskCache;
+    taskCenterEl.style.display = tasks.length ? 'block' : 'none';
+    if (!tasks.length) {
+        taskListEl.innerHTML = '';
+        taskRenderSig = '';
+        return;
+    }
+    const sig = JSON.stringify(tasks.map(t => [t.id, t.status, t.progress, t.message, t.title, t.filename, t.error, t.queue_position]));
+    if (sig === taskRenderSig) return;
+    taskRenderSig = sig;
+    taskListEl.innerHTML = tasks.map(t => {
+        const st = t.status || 'pending';
+        const active = st === 'downloading' || st === 'converting';
+        const pending = st === 'pending';
+        const done = st === 'complete';
+        const failed = st === 'error';
+        let statusText = TASK_STATUS_LABEL[st] || st;
+        if (pending && t.queue_position > 1) statusText += ` · 第 ${t.queue_position} 位`;
+        const pct = Math.max(0, Math.min(100, Math.round(t.progress || 0)));
+        const nameRaw = taskDisplayName(t);
+        const name = escapeHtml(nameRaw);
+        let actions = '';
+        if (failed && t.url) {
+            actions += `<button type="button" class="task-btn retry" data-retry="${escapeAttr(t.id)}">重试</button>`;
+        }
+        if (done && t.filename) {
+            actions += `<a class="task-btn" href="${api('/download/' + encodeURIComponent(t.filename))}" download="${escapeAttr(t.filename)}">保存</a>`;
+        }
+        if (done || failed) {
+            actions += `<button type="button" class="task-btn dismiss" data-dismiss="${escapeAttr(t.id)}" title="清除记录">✕</button>`;
+        }
+        let sub = '';
+        if (failed) {
+            sub = `<div class="task-sub err" title="${escapeAttr(t.error || t.message || '')}">${escapeHtml(t.error || t.message || '未知错误')}</div>`;
+        } else if (active || pending) {
+            sub = `<div class="task-sub" title="${escapeAttr(t.message || '')}">${escapeHtml(t.message || (active ? '处理中…' : '等待开始'))}</div>`;
+        }
+        return `<div class="task-item ${st}">
+            <div class="task-top">
+                <span class="task-status">${statusText}</span>
+                ${active ? `<span class="task-pct">${pct}%</span>` : ''}
+                <div class="task-actions">${actions}</div>
+            </div>
+            <div class="task-name" title="${escapeAttr(nameRaw)}">${name}</div>
+            ${sub}
+            ${(active || pending) ? `<div class="task-bar"><div class="task-bar-fill" style="width:${pending ? 4 : pct}%"></div></div>` : ''}
+        </div>`;
+    }).join('');
+}
+
+async function refreshTasks() {
+    try {
+        const resp = await fetch(api('/progress'));
+        if (!resp.ok) return;
+        const data = await resp.json();
+        const tasks = data.tasks || [];
+        let completedNew = false;
+        for (const t of tasks) {
+            if (t.status === 'complete' && !taskCompletedSeen.has(t.id)) {
+                taskCompletedSeen.add(t.id);
+                if (tasksInitialized) completedNew = true;
+            }
+        }
+        tasksInitialized = true;
+        taskCache = tasks;
+        renderTaskList();
+        if (completedNew) await loadFiles();
+    } catch (e) {
+        // 轮询失败忽略，下一次重试
+    }
+}
+
+async function retryTask(taskId) {
+    const task = taskCache.find(t => t.id === taskId);
+    if (!task || !task.url) return;
+    try {
+        const resp = await fetch(api('/download'), {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+            body: `url=${encodeURIComponent(task.url)}`
+        });
+        const data = await resp.json();
+        if (!resp.ok) throw new Error(data.detail || '重试失败');
+        // 清除旧的失败记录，避免重复
+        try { await fetch(api(`/progress/${encodeURIComponent(taskId)}`), { method: 'DELETE' }); } catch (_) {}
+        taskCache = taskCache.filter(t => t.id !== taskId);
+        await refreshTasks();
+    } catch (e) {
+        alert('重试失败: ' + e.message);
+    }
+}
+
+async function dismissTask(taskId) {
+    try {
+        await fetch(api(`/progress/${encodeURIComponent(taskId)}`), { method: 'DELETE' });
+        taskCache = taskCache.filter(t => t.id !== taskId);
+        taskRenderSig = '';
+        renderTaskList();
+        await refreshTasks();
+    } catch (_) {}
+}
+
+if (taskListEl) {
+    taskListEl.addEventListener('click', (e) => {
+        const retryBtn = e.target.closest('[data-retry]');
+        if (retryBtn) { retryTask(retryBtn.dataset.retry); return; }
+        const dismissBtn = e.target.closest('[data-dismiss]');
+        if (dismissBtn) { dismissTask(dismissBtn.dataset.dismiss); }
+    });
+}
+if (clearDoneTasksBtn) {
+    clearDoneTasksBtn.addEventListener('click', async () => {
+        const finished = taskCache.filter(t => t.status === 'complete' || t.status === 'error');
+        for (const t of finished) {
+            try { await fetch(api(`/progress/${encodeURIComponent(t.id)}`), { method: 'DELETE' }); } catch (_) {}
+        }
+        await refreshTasks();
+    });
+}
+
+function startTaskPolling() {
+    refreshTasks();
+    if (taskPollTimer) return;
+    taskPollTimer = setInterval(() => {
+        if (!document.hidden) refreshTasks();
+    }, 2000);
+}
 
 // 开始监听进度
 function startProgressListener(taskId) {
@@ -1451,6 +1597,7 @@ document.addEventListener('DOMContentLoaded', () => {
     loadFiles();
     loadPlaylists();
     renderPlaylists();
+    startTaskPolling();
 
     // 拖动排序：曲库 + 歌单内歌曲
     initDragSort(filesList, '.file-item', (names) => saveLibraryOrder(names));

@@ -67,6 +67,15 @@
                 <span class="error-icon">!</span>
                 <span id="errorText">下载失败</span>
             </div>
+
+            <!-- 下载任务中心：排队 / 下载中 / 转换中 / 已完成 / 失败可重试 -->
+            <section class="task-center" id="taskCenter" style="display:none;">
+                <div class="task-center-head">
+                    <span>下载任务</span>
+                    <button type="button" id="clearDoneTasksBtn" title="清除已完成和失败的任务记录">清除已结束</button>
+                </div>
+                <div class="task-list" id="taskList"></div>
+            </section>
         </section>
 
         <section class="panel playlist-section" id="playlistSection">

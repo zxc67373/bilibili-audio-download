@@ -29,21 +29,23 @@ logger = logging.getLogger(__name__)
 class TaskManager:
     """下载任务管理器"""
 
-    # 任务在内存中的最长保留时间。任务只用于给前端推送进度，
-    # 超过该时间即使仍在运行也不再被查询到（前端已有 5 分钟 SSE 超时兜底）。
-    TTL_SECONDS = 3600
+    # 任务在内存中的保留时间：供下载中心展示排队/下载中/失败/已完成并可重试，
+    # 24 小时内有效（服务重启后清空）。
+    TTL_SECONDS = 24 * 3600
 
     def __init__(self):
         self._tasks: Dict[str, Dict[str, Any]] = {}
         self._lock = threading.Lock()
 
-    def create_task(self) -> str:
+    def create_task(self, url: str = "") -> str:
         """创建新任务"""
         task_id = str(uuid.uuid4())
         with self._lock:
             self._prune_locked()
             self._tasks[task_id] = {
                 "id": task_id,
+                "url": url,
+                "title": None,
                 "status": "pending",
                 "progress": 0,
                 "message": "等待开始",
@@ -57,6 +59,14 @@ class TaskManager:
         """获取任务状态"""
         with self._lock:
             return self._tasks.get(task_id, {}).copy()
+
+    def list_tasks(self) -> list:
+        """全部任务（新建的在前）"""
+        with self._lock:
+            self._prune_locked()
+            tasks = [t.copy() for t in self._tasks.values()]
+        tasks.sort(key=lambda t: t.get("created_at") or "", reverse=True)
+        return tasks
 
     def update_task(self, task_id: str, **kwargs):
         """更新任务状态"""
@@ -73,7 +83,8 @@ class TaskManager:
         """清除过期任务（调用方须已持有 _lock）"""
         cutoff = datetime.now() - timedelta(seconds=self.TTL_SECONDS)
         stale = [tid for tid, t in self._tasks.items()
-                 if datetime.fromisoformat(t["created_at"]) < cutoff]
+                 if t.get("status") not in ("pending", "downloading", "converting")
+                 and datetime.fromisoformat(t["created_at"]) < cutoff]
         for tid in stale:
             self._tasks.pop(tid, None)
         if stale:
@@ -336,6 +347,9 @@ class Downloader:
                 message="排队中，等待前一个下载完成…"
             )
             self._download_lock.acquire()
+        task_manager.update_task(
+            task_id, status='downloading', progress=1, message='解析视频信息…'
+        )
         try:
             return self._download_locked(url, task_id)
         finally:
@@ -388,6 +402,7 @@ class Downloader:
 
         title = info.get('title', 'unknown')
         title = self._sanitize_filename(title)
+        task_manager.update_task(task_id, title=title)
         # 获取封面 URL
         thumbnail_url = info.get('thumbnail')
         video_duration = info.get('duration', 0)
